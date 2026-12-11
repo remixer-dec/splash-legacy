@@ -29,7 +29,9 @@ left out below macOS 26; Apple7/8 run their simdgroup-matrix counterparts.
 ```
 
 `--model` is only the ID the API reports. The draft is the family's DFlash2 draft (`incoai/<family>-DFlash2`),
-from the Hugging Face cache or a local directory. The first `serve` also creates `.venv` with pip.
+from the Hugging Face cache or a local directory (safetensors). The first `serve` creates `.venv` and
+installs `install/requirements.txt` into it with pip, unless `SPLASH_PYTHON=python` names a Python of your own
+(3.10 or later) that already has those packages: then nothing is installed.
 
 ## License
 
