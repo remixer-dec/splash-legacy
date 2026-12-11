@@ -26,6 +26,10 @@ struct SourceLibraryReport {
   double seconds = 0;
 };
 
+// The system's default Metal device, or its first one: before macOS 26 a
+// command-line program gets no default device unless it links CoreGraphics.
+[[nodiscard]] id<MTLDevice> systemDevice();
+
 [[nodiscard]] id<MTLLibrary> compileSourceLibrary(id<MTLDevice> device, const std::string &directory,
                                                   SourceLibraryReport &report);
 

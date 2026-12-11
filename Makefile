@@ -229,7 +229,7 @@ KERNEL_CHECK := $(BUILD)/kernel-check
 $(KERNEL_CHECK): dev/tools/kernel_check.mm runtime/metal/SourceLibrary.mm \
 		runtime/metal/SourceLibrary.hpp | $(BUILD)
 	$(CXX) $(ENGINE_OBJCXXFLAGS) dev/tools/kernel_check.mm runtime/metal/SourceLibrary.mm \
-		-framework Foundation -framework Metal -o $@
+		-framework Foundation -framework Metal -framework CoreGraphics -o $@
 
 .PHONY: kernel-check
 kernel-check: $(KERNEL_CHECK) $(BUNDLED_KERNELS)
@@ -241,8 +241,10 @@ $(HOST_STEP_LIB): $(HOST_STEP_SOURCE) | $(BUILD)
 
 ENGINE_BUILD := $(BUILD)/engine
 ENGINE_LIBRARY := $(ENGINE_BUILD)/libsplash.a
+# CoreGraphics: before macOS 26 a command-line program gets no default Metal
+# device without it.
 ENGINE_LINKFLAGS := -framework Foundation -framework Metal -framework IOKit \
-	-framework IOSurface
+	-framework IOSurface -framework CoreGraphics
 ENGINE_DEPFLAGS := -MMD -MP
 # Configuration belongs to each successful output, not to a shared timestamp:
 # macOS make can treat a new stamp and an old binary in the same second as equal.

@@ -78,6 +78,11 @@ std::string firstError(const std::string &message) {
 
 } // namespace
 
+id<MTLDevice> systemDevice() {
+  if (id<MTLDevice> device = MTLCreateSystemDefaultDevice()) return device;
+  return MTLCopyAllDevices().firstObject;
+}
+
 id<MTLLibrary> compileSourceLibrary(id<MTLDevice> device, const std::string &directory,
                                     SourceLibraryReport &report) {
   namespace fs = std::filesystem;

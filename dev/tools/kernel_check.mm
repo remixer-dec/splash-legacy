@@ -52,9 +52,10 @@ std::string firstLine(NSError *error) {
 int main(int argc, char **argv) {
   @autoreleasepool {
     const std::string kernels = argc > 1 ? argv[1] : "build/kernels";
-    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    id<MTLDevice> device = splash::metal::systemDevice();
     if (!device) {
-      std::fprintf(stderr, "no Metal device\n");
+      std::fprintf(stderr, "no Metal device (MTLCopyAllDevices found %lu)\n",
+                   (unsigned long)MTLCopyAllDevices().count);
       return 1;
     }
     const NSOperatingSystemVersion os = NSProcessInfo.processInfo.operatingSystemVersion;
