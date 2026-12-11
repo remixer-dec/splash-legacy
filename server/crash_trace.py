@@ -25,7 +25,7 @@ import time
 from collections import deque
 from contextlib import suppress
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Sequence
 
@@ -158,7 +158,7 @@ class CrashTraceRing:
             entries = tuple(self._entries)
         document = {
             "schema_version": TRACE_SCHEMA_VERSION,
-            "created_at": datetime.now(UTC).isoformat(),
+            "created_at": datetime.now(timezone.utc).isoformat(),
             "generation": generation,
             "pid": pid,
             "process_returncode": process_returncode,
@@ -177,7 +177,7 @@ class CrashTraceRing:
         }
         try:
             DEFAULT_TRACE_DIRECTORY.mkdir(parents=True, exist_ok=True, mode=0o700)
-            timestamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S.%fZ")
+            timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
             target = DEFAULT_TRACE_DIRECTORY / (
                 f"splash-crash-g{generation}-{timestamp}.json"
             )

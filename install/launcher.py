@@ -163,8 +163,10 @@ def _ensure_runtime():
             except BlockingIOError:
                 diagnostics.print_line("Another Splash build is running; waiting...")
                 fcntl.flock(lock, fcntl.LOCK_EX)
+            # An own Python (SPLASH_PYTHON) takes no environment of Splash's.
+            environment = [] if paths.OWN_PYTHON else ["install-environment"]
             for command in (
-                ["make", "platform-check", "install-environment"],
+                ["make", "platform-check", *environment],
                 ["make", "-j4", "all"],
             ):
                 if subprocess.run(
@@ -232,7 +234,7 @@ def _prepare_local_model(args):
     # terminal on stderr.
     command = [
         str(paths.PYTHON),
-        "-P",
+        *paths.PYTHON_FLAGS,
         "-m",
         "install.local",
         "--models",
@@ -403,7 +405,7 @@ def _server(args, model_dir, record):
     command = [
         str(paths.PYTHON),
         "-u",
-        "-P",
+        *paths.PYTHON_FLAGS,
         "-m",
         "server.server",
         str(model_dir),

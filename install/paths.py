@@ -1,6 +1,7 @@
 """Immutable program files and writable per-user data, for source or release."""
 
 import os
+import shutil
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -38,5 +39,28 @@ RUNTIME = _SUPPORT / "runtime" if PACKAGED else ROOT / "build/runtime"
 # source checkout's too, so that one can tell another's that went
 # (hub.release). SPLASH_DATA_DIR never moves it.
 PIN_OWNERS = _SUPPORT / "pin-owners"
-PYTHON = ROOT / ("python/bin/python3" if PACKAGED else ".venv/bin/python")
+
+
+def own_python(value):
+    """The Python SPLASH_PYTHON's `value` names, a path or a command on PATH,
+    as an absolute path; None for no value."""
+    if not value:
+        return None
+    found = shutil.which(os.path.expanduser(value))
+    if found is None:
+        raise SystemExit(f"error: SPLASH_PYTHON names no Python: {value!r}")
+    return Path(found).absolute()
+
+
+# A source checkout's Python of the user's own (SPLASH_PYTHON, 3.10 or later)
+# with Splash's packages already installed (install/requirements.txt), which
+# runs the installer and the server in place of .venv: no environment is
+# created and nothing is installed for it, and a missing package fails at its
+# import.
+OWN_PYTHON = None if PACKAGED else own_python(os.environ.get("SPLASH_PYTHON"))
+PYTHON = OWN_PYTHON or ROOT / ("python/bin/python3" if PACKAGED else ".venv/bin/python")
+# The flags of each Python program the launcher starts: -P keeps the working
+# directory off sys.path, an option of Python 3.11 on, which an own Python may
+# predate (where the working directory leads sys.path as -m puts it there).
+PYTHON_FLAGS = () if OWN_PYTHON else ("-P",)
 BINARY = ROOT / ("engine/splash" if PACKAGED else "build/splash")

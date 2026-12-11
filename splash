@@ -12,6 +12,16 @@ while [ -L "$script" ]; do
 done
 ROOT=$(CDPATH= cd -P -- "$(dirname -- "$script")" && pwd -P)
 
+# SPLASH_PYTHON: a Python of the user's own, 3.10 or later, with Splash's
+# packages, which runs Splash without .venv (install/paths.py).
+if [ -n "${SPLASH_PYTHON:-}" ]; then
+    if "$SPLASH_PYTHON" -c 'import sys; raise SystemExit(sys.version_info[:2] < (3, 10))' >/dev/null 2>&1; then
+        exec "$SPLASH_PYTHON" -u "$ROOT/install/launcher.py" "$@"
+    fi
+    echo "SPLASH_PYTHON ($SPLASH_PYTHON) is not Python 3.10 or later." >&2
+    exit 1
+fi
+
 for python in "$ROOT/.venv/bin/python" python3.13 python3 python3.12 python3.14; do
     if (test -x "$python" 2>/dev/null || command -v "$python" >/dev/null 2>&1) \
         && "$python" -c 'import sys; raise SystemExit(not ((3, 12) <= sys.version_info[:2] < (3, 15)))' \
