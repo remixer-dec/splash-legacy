@@ -546,7 +546,8 @@ inline constexpr ProjectionCalibration kApple10LargeProjection = [] {
   ProjectionCalibration row = kApple10Projection;
   WaveLaw law = kApple10StagedLaw;
   law.wideSaturating = 4;
-  row.stagedSplits = law;
+  // A whole variant's assignment: the Command Line Tools' libc++ (macOS 14) has no constexpr converting one.
+  row.stagedSplits = SplitLaw(law);
   row.narrowPrefillWaves = kApple10LargeNarrowPrefillWaves;
   return row;
 }();
