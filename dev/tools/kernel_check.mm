@@ -10,7 +10,13 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
+#include <algorithm>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <utility>
+#include <vector>
 #include <exception>
 #include <string>
 
@@ -37,6 +43,24 @@ const Probe kProbes[] = {
      "template <class... T> float sum3(T... t) { return (t + ... + 0.0f); }"},
     {"static_assert without message", "static_assert(sizeof(float) == 4); o[0] = 0;"},
     {"pragma clang fp reassociate", "\n#pragma clang fp reassociate(off)\n o[0] = o[1] + o[2];"},
+    // The split reductions' memory model (kernels/common/split_reduce.h).
+    {"coherent(device) pointer", "store1(reinterpret_cast<device coherent(device) float *>(o));",
+     "inline void store1(device coherent(device) float *p) { p[0] = 1; }"},
+    {"device fence seq_cst", "atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device); o[0] = 0;"},
+    {"threadgroup atomic_uint", "threadgroup atomic_uint a; atomic_store_explicit(&a, 0u, memory_order_relaxed); "
+                                "o[0] = float(atomic_load_explicit(&a, memory_order_relaxed));"},
+    {"device atomic_float", "atomic_fetch_add_explicit((device atomic_float *)o, 1.0f, memory_order_relaxed);"},
+    {"as_type<bfloat4>", "uint2 u = as_type<uint2>(float2(o[0], o[1])); o[0] = float4(as_type<bfloat4>(u)).x;"},
+    {"numeric_limits<float>", "o[0] = -numeric_limits<float>::infinity();"},
+    // What a rewrite of the lambdas could use instead.
+    {"local struct functor", "struct F { float k; float operator()(float x) const { return x + k; } }; "
+                             "F f{o[1]}; o[0] = f(o[0]);"},
+    {"thread reference member", "float v = o[0]; R r{v}; r.bump(); o[0] = v;",
+     "struct R { thread float &x; void bump() { x += 1; } };"},
+    {"functor template argument", "o[0] = apply(Twice(), o[0]);",
+     "struct Twice { template <class T> T operator()(T x) const { return 2 * x; } };\n"
+     "template <class Fn> float apply(Fn fn, float x) { return fn(x); }"},
+    {"statement expression", "o[0] = ({ float t = o[1]; t * 2; });"},
 };
 
 std::string firstLine(NSError *error) {
@@ -84,6 +108,22 @@ int main(int argc, char **argv) {
                   (unsigned long)library.functionNames.count, report.seconds);
       for (const std::string &failure : report.failures) std::printf("  FAIL  %s\n", failure.c_str());
       if (!report.failures.empty()) std::printf("  (full compiler output: %s/**/*.log)\n", kernels.c_str());
+      // Every distinct error in every log, most frequent first: the compiler stops a source at its first errors, so
+      // the first ones per source hide the rest.
+      std::map<std::string, int> errors;
+      for (const auto &entry : std::filesystem::recursive_directory_iterator(kernels)) {
+        if (entry.path().extension() != ".log") continue;
+        std::ifstream log(entry.path());
+        for (std::string line; std::getline(log, line);) {
+          const size_t at = line.find("error: ");
+          if (at != std::string::npos) ++errors[line.substr(at + 7)];
+        }
+      }
+      std::vector<std::pair<int, std::string>> ranked;
+      for (const auto &[message, count] : errors) ranked.emplace_back(count, message);
+      std::sort(ranked.rbegin(), ranked.rend());
+      if (!ranked.empty()) std::printf("\nDistinct errors in the logs (%zu):\n", ranked.size());
+      for (const auto &[count, message] : ranked) std::printf("  %4d  %s\n", count, message.c_str());
     } catch (const std::exception &error) {
       std::printf("  %s\n", error.what());
       return 1;
