@@ -2627,11 +2627,15 @@ MetalBackend::MetalBackend(std::string metallibPath, double residencyKeepAliveSe
         }
         // Residency sets need macOS 15; on macOS 14 buffers go without one, and
         // each command makes resident what its encoders use as before.
+#if SPLASH_RESIDENCY_SETS
         if (@available(macOS 15.0, *))
             impl_->residency = std::make_shared<Residency>(
                 impl_->device,
                 impl_->newPipeline(impl_->library, Residency::kKickPipeline), residencyKeepAliveSeconds,
                 std::move(busy));
+#else
+        (void)busy;
+#endif
     }
     impl_->sampleDeviceMemory();
 }

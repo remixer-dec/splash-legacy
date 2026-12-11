@@ -14,11 +14,21 @@
 
 // MTLResidencySet is macOS 15 API. The backend creates a Residency only where
 // the system has it (MetalBackend::MetalBackend); on macOS 14 it has none.
+// The macOS 14 SDK (the Command Line Tools' there) does not declare it at
+// all: SPLASH_RESIDENCY_SETS is 0, and Residency is an empty stand-in the
+// backend never constructs.
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+#define SPLASH_RESIDENCY_SETS 1
+#else
+#define SPLASH_RESIDENCY_SETS 0
+#endif
+
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunguarded-availability-new"
 
 namespace splash::metal {
 
+#if SPLASH_RESIDENCY_SETS
 // Holds every buffer of a backend in one residency set, wired between the
 // commands of its command queue. One request holds them only about two
 // seconds, so a heartbeat requests residency every 500 ms. After keepAlive
@@ -195,6 +205,21 @@ private:
   AwakeClock::time_point lastUse_;
   bool held_ = false;
 };
+#else
+class Residency final {
+public:
+  static constexpr std::string_view kKickPipeline = "residency_kick";
+  struct Busy {
+    bool inFlight = false;
+    AwakeClock::time_point completed;
+  };
+  Residency() = delete;
+  void add(id<MTLBuffer>) {}
+  void remove(id<MTLBuffer>) {}
+  void command() {}
+  void use() {}
+};
+#endif
 
 } // namespace splash::metal
 
