@@ -87,8 +87,9 @@ int main(int argc, char **argv) {
                 long(os.minorVersion), long(os.patchVersion),
                 [device supportsFamily:MTLGPUFamilyApple7] ? "yes" : "no");
 
+    // A probe's FAIL is information (macOS 14 has no lambdas, for one; the kernels do without them): the exit status
+    // is the kernel sources'.
     std::printf("Language probes (newest Metal language the system has):\n");
-    int probeFailures = 0;
     for (const Probe &probe : kProbes) {
       NSString *source = [NSString
           stringWithFormat:@"#include <metal_stdlib>\nusing namespace metal;\n%s\n"
@@ -97,15 +98,16 @@ int main(int argc, char **argv) {
       NSError *error = nil;
       id<MTLLibrary> library = [device newLibraryWithSource:source options:[MTLCompileOptions new] error:&error];
       std::printf("  %-32s %s\n", probe.name, library ? "ok" : ("FAIL  " + firstLine(error)).c_str());
-      probeFailures += library ? 0 : 1;
     }
 
     std::printf("\nKernel sources (%s):\n", kernels.c_str());
+    bool sourcesFailed = false;
     try {
       splash::metal::SourceLibraryReport report;
       id<MTLLibrary> library = splash::metal::compileSourceLibrary(device, kernels, report);
       std::printf("  %zu compiled, %zu failed, %lu kernels, %.1f s\n", report.compiled, report.failures.size(),
                   (unsigned long)library.functionNames.count, report.seconds);
+      sourcesFailed = !report.failures.empty();
       for (const std::string &failure : report.failures) std::printf("  FAIL  %s\n", failure.c_str());
       if (!report.failures.empty()) std::printf("  (full compiler output: %s/**/*.log)\n", kernels.c_str());
       // Every distinct error in every log, most frequent first: the compiler stops a source at its first errors, so
@@ -128,6 +130,6 @@ int main(int argc, char **argv) {
       std::printf("  %s\n", error.what());
       return 1;
     }
-    return probeFailures ? 2 : 0;
+    return sourcesFailed ? 2 : 0;
   }
 }
