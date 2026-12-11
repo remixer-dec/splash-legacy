@@ -171,30 +171,6 @@ struct ThinkingBudget final {
   bool operator==(const ThinkingBudget &) const = default;
 };
 
-// Immutable view of the fields a model needs to activate a sequence.  Engine
-// priority and deadline policy deliberately do not cross this boundary.
-struct ModelRequest final {
-  uint64_t id = 0;
-  std::span<const uint32_t> prompt;
-  std::span<const struct ImageSpan> images;
-  std::span<const uint8_t> imagePixels;
-  uint32_t maxNewTokens = 0;
-  SamplingParameters sampling;
-  ConstraintMode constraint = ConstraintMode::None;
-  // Nonempty selects score-only mode: prefill runs to completion, no token is
-  // generated, and the raw final-position logits at these ids are returned in
-  // ModelStepResult::scoreLogits. maxNewTokens must be zero.
-  std::span<const uint32_t> scoreTokens{};
-  // RequestFlag bits.
-  uint32_t flags = 0;
-  // The engine request's thinking budget; null for a request without one.
-  const ThinkingBudget *thinkingBudget = nullptr;
-  // Prompt tokens the lane takes from a cached state. Images that end at or
-  // before it are neither staged nor encoded; their spans still place
-  // rotary positions.
-  uint32_t restoredTokens = 0;
-};
-
 // One image in the prompt: the run of placeholder tokens it occupies (one per
 // merged 2x2 patch group, row-major over the merged grid), the patch grid of
 // the image's prepared pixels, in patches of the model's tower's side
@@ -220,6 +196,30 @@ struct ImageSpan final {
     return grid().pixelBytes(patchPixels);
   }
   bool operator==(const ImageSpan &) const = default;
+};
+
+// Immutable view of the fields a model needs to activate a sequence.  Engine
+// priority and deadline policy deliberately do not cross this boundary.
+struct ModelRequest final {
+  uint64_t id = 0;
+  std::span<const uint32_t> prompt;
+  std::span<const ImageSpan> images;
+  std::span<const uint8_t> imagePixels;
+  uint32_t maxNewTokens = 0;
+  SamplingParameters sampling;
+  ConstraintMode constraint = ConstraintMode::None;
+  // Nonempty selects score-only mode: prefill runs to completion, no token is
+  // generated, and the raw final-position logits at these ids are returned in
+  // ModelStepResult::scoreLogits. maxNewTokens must be zero.
+  std::span<const uint32_t> scoreTokens{};
+  // RequestFlag bits.
+  uint32_t flags = 0;
+  // The engine request's thinking budget; null for a request without one.
+  const ThinkingBudget *thinkingBudget = nullptr;
+  // Prompt tokens the lane takes from a cached state. Images that end at or
+  // before it are neither staged nor encoded; their spans still place
+  // rotary positions.
+  uint32_t restoredTokens = 0;
 };
 
 // The first rule a request's image spans break, or none: each covers a valid
