@@ -105,7 +105,7 @@ HTTP_SMOKE_ARGS ?=
 # before install-environment rebuilds it.
 install-development: install-environment
 	@$(ANNOUNCE_INSTALL_WAIT)
-	@/usr/bin/lockf -k "$(INSTALL_LOCK)" $(MAKE) --no-print-directory \
+	@$(LOCKF) -k "$(INSTALL_LOCK)" $(MAKE) --no-print-directory \
 		-f "$(SPLASH_MAKEFILE)" _install-development
 
 _install-development:

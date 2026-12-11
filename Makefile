@@ -12,7 +12,10 @@ VENV_STAMP = $(VENV)/.requirements-installed
 # Held while the environment is set up. lockf waits for it without a word, so
 # each wait for it is announced first.
 INSTALL_LOCK = $(VENV).install.lock
-ANNOUNCE_INSTALL_WAIT = /usr/bin/lockf -s -k -t 0 "$(INSTALL_LOCK)" true \
+# lockf(1), or before macOS has one (macOS 14) dev/tools/lockf.py, its part
+# these use.
+LOCKF = $(if $(wildcard /usr/bin/lockf),/usr/bin/lockf,$(BUILD_ID_PYTHON) "$(dir $(SPLASH_MAKEFILE))dev/tools/lockf.py")
+ANNOUNCE_INSTALL_WAIT = $(LOCKF) -s -k -t 0 "$(INSTALL_LOCK)" true \
 	|| echo "Another setup of $(VENV) is running; waiting..."
 REQUIREMENTS := install/requirements.txt
 PYTHON_CANDIDATES ?= python3.13 python3 python3.12 python3.14
@@ -124,7 +127,7 @@ platform-check:
 
 install-environment:
 	@$(ANNOUNCE_INSTALL_WAIT)
-	@/usr/bin/lockf -k "$(INSTALL_LOCK)" $(MAKE) --no-print-directory \
+	@$(LOCKF) -k "$(INSTALL_LOCK)" $(MAKE) --no-print-directory \
 		-f "$(SPLASH_MAKEFILE)" _install-environment
 
 # The environment is created from the interpreter under the candidate's
