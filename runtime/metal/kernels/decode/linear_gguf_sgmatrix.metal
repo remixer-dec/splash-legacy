@@ -387,13 +387,26 @@ template <class F, bool F32 = false> inline Coef<F> coefficient(CoefSource<F> sr
   else return s;
 }
 
+// A span's chunks c of the two fragments' columns, from their weight streams p0, p1: ch[nf][0] of its first group,
+// ch[nf][1] of its second, a plane tile of payloads on.
+typedef device uchar *WeightStream;
+template <class F>
+__attribute__((always_inline)) inline void load_span_chunks(thread WeightStream (&p0)[2], thread WeightStream (&p1)[2],
+                                                            uint c, thread typename F::Chunk (&ch)[2][2]) {
+#pragma unroll
+  for (uint nf = 0; nf < 2; ++nf) {
+    ch[nf][0] = F::loadChunk(p0[nf], p1[nf], c);
+    ch[nf][1] = F::loadChunk(p0[nf] + QUANT_TILE_ROWS * F::P0, p1[nf] + QUANT_TILE_ROWS * F::P1, c);
+  }
+}
+
 // One threadgroup: 4 simdgroups x GGUF_REGISTER_COLUMNS = GGUF_TILE_COLUMNS columns of one segment,
 // L request lanes of eight rows, one K partition (tg.y) of `splits`, into a destination of type Out; F32 widens the
 // operands for Apple7/8.
 template <class F, uint L, GgufEpilogue Ep, bool F32 = false, class Out>
 inline void decode(device const TableElem<F32> *table, device const float *sums, device uchar *w0,
                    device uchar *w1, device uchar *meta, device Out *out,
-                   device coherent(device) float *partials, device atomic_uint *counters,
+                   device SPLASH_COHERENT float *partials, device atomic_uint *counters,
                    device const bfloat *aux, const GgufDecodeParams p, uint2 tg, uint tid, uint sg,
                    uint lane, threadgroup const LutPair<F, F32> *lut, threadgroup Coef<F> *coefs,
                    threadgroup uint *arrival) {
@@ -425,13 +438,6 @@ inline void decode(device const TableElem<F32> *table, device const float *sums,
   // flight more simdgroups fit a core, 3-5% faster at one to four lanes on
   // an M1 Max.
   typename F::Chunk cur[2][2], nxt[2][2];
-  const auto load = [&](thread typename F::Chunk (&ch)[2][2]) __attribute__((always_inline)) {
-#pragma unroll
-    for (uint nf = 0; nf < 2; ++nf) {
-      ch[nf][0] = F::loadChunk(p0[nf], p1[nf], c);
-      ch[nf][1] = F::loadChunk(p0[nf] + QUANT_TILE_ROWS * F::P0, p1[nf] + QUANT_TILE_ROWS * F::P1, c);
-    }
-  };
   typedef TableElem<F32> T;
   device const vec<T, 8> *xt =
       reinterpret_cast<device const vec<T, 8> *>(table + ulong(first) * GGUF_TABLE16_SPAN_VALUES);
@@ -441,7 +447,7 @@ inline void decode(device const TableElem<F32> *table, device const float *sums,
   float2 acc[L][2];
 #pragma unroll
   for (uint r = 0; r < L; ++r) acc[r][0] = acc[r][1] = float2(0);
-  load(cur);
+  load_span_chunks<F>(p0, p1, c, cur);
   for (uint u = u0; u < u1; ++u) {
     // This unit's coefficients for the simdgroup's NC columns, each decoded
     // once. Every source load is issued before the first decode waits for one,
@@ -484,7 +490,7 @@ inline void decode(device const TableElem<F32> *table, device const float *sums,
         p1[nf] += 2 * QUANT_TILE_ROWS * F::P1;
       }
       if constexpr (!F32) {
-        if (more) load(nxt);
+        if (more) load_span_chunks<F>(p0, p1, c, nxt);
       }
       if constexpr (F32 && S::SpanChain) {
         float2 dot[L][2];
@@ -599,7 +605,7 @@ inline void decode(device const TableElem<F32> *table, device const float *sums,
       seeds += GGUF_TABLE16_SPAN_SEEDS;
       s32 += GGUF_TABLE16_SPAN_SUMS;
       if constexpr (F32) {
-        if (more) load(cur);
+        if (more) load_span_chunks<F>(p0, p1, c, cur);
       } else if (more) {
 #pragma unroll
         for (uint nf = 0; nf < 2; ++nf) cur[nf][0] = nxt[nf][0], cur[nf][1] = nxt[nf][1];
@@ -611,25 +617,28 @@ inline void decode(device const TableElem<F32> *table, device const float *sums,
     // tile of destination columns: the segments of a projection never share them.
     const uint stride = p.out_stride;
     device atomic_uint *counter = counters + (p.out_offset + base) / GGUF_TILE_COLUMNS;
+    // Lane row r, split s, fragment nf at ((r * splits + s) * 8 + fn) * stride + p.out_offset + base + nf * 8 + fm,
+    // its second row `stride` on.
+    const ulong split_stride = 8 * ulong(stride);
 #pragma unroll
     for (uint r = 0; r < L; ++r)
 #pragma unroll
       for (uint nf = 0; nf < 2; ++nf) {
-        device coherent(device) float *slot =
+        device SPLASH_COHERENT float *slot =
             partials + ((ulong(r) * splits + tg.y) * 8 + fn) * stride + p.out_offset + base + nf * 8 + fm;
-        slot[0] = acc[r][nf].x;
-        slot[stride] = acc[r][nf].y;
+        split_store(slot, acc[r][nf].x);
+        split_store(slot + stride, acc[r][nf].y);
       }
     if (!split_arrive_last(counter, splits, tid, arrival)) return;
 #pragma unroll
     for (uint r = 0; r < L; ++r)
 #pragma unroll
-      for (uint nf = 0; nf < 2; ++nf)
-        acc[r][nf] = split_sum(acc[r][nf], tg.y, splits, [&](uint s) {
-          device coherent(device) float *slot =
-              partials + ((ulong(r) * splits + s) * 8 + fn) * stride + p.out_offset + base + nf * 8 + fm;
-          return float2(slot[0], slot[stride]);
-        });
+      for (uint nf = 0; nf < 2; ++nf) {
+        device SPLASH_COHERENT const float *first_slot =
+            partials + (ulong(r) * splits * 8 + fn) * stride + p.out_offset + base + nf * 8 + fm;
+        acc[r][nf] = float2(split_sum_strided(acc[r][nf].x, tg.y, splits, first_slot, split_stride),
+                            split_sum_strided(acc[r][nf].y, tg.y, splits, first_slot + stride, split_stride));
+      }
     split_release(counter, tid);
   }
 #pragma unroll
@@ -651,7 +660,7 @@ template <class F, uint L, bool F32, class Out>
 inline void decode_fragment_paired(device const TableElem<F32> *table, device const float *sums,
                                    device uchar *g0, device uchar *g1, device uchar *gm,
                                    device uchar *u0, device uchar *u1, device uchar *um,
-                                   device Out *out, device coherent(device) float *partials,
+                                   device Out *out, device SPLASH_COHERENT float *partials,
                                    device atomic_uint *counters, const GgufDecodeParams p,
                                    uint2 tg, uint tid, uint sg, uint lane,
                                    threadgroup const LutPair<F, F32> *lut,
@@ -677,13 +686,6 @@ inline void decode_fragment_paired(device const TableElem<F32> *table, device co
   device uchar *p1[2] = {g1 + at * F::P1, u1 + at * F::P1};
 
   typename F::Chunk cur[2][2], nxt[2][2];
-  const auto load = [&](thread typename F::Chunk (&ch)[2][2]) __attribute__((always_inline)) {
-#pragma unroll
-    for (uint nf = 0; nf < 2; ++nf) {
-      ch[nf][0] = F::loadChunk(p0[nf], p1[nf], c);
-      ch[nf][1] = F::loadChunk(p0[nf] + QUANT_TILE_ROWS * F::P0, p1[nf] + QUANT_TILE_ROWS * F::P1, c);
-    }
-  };
   typedef TableElem<F32> T;
   device const vec<T, 8> *xt = reinterpret_cast<device const vec<T, 8> *>(table + ulong(first) * GGUF_TABLE16_SPAN_VALUES);
   device const float *seeds = sums + ulong(first) * GGUF_TABLE16_SPAN_SEEDS;
@@ -692,7 +694,7 @@ inline void decode_fragment_paired(device const TableElem<F32> *table, device co
   float2 acc[L][2];
 #pragma unroll
   for (uint r = 0; r < L; ++r) acc[r][0] = acc[r][1] = float2(0);
-  load(cur);
+  load_span_chunks<F>(p0, p1, c, cur);
   for (uint u = u0_split; u < u1_split; ++u) {
     constexpr uint JS = F32 && S::SpanChain ? 2 : 1;
     constexpr uint I = (NC * S::J / JS + 31) / 32;
@@ -730,7 +732,7 @@ inline void decode_fragment_paired(device const TableElem<F32> *table, device co
         p1[nf] += 2 * QUANT_TILE_ROWS * F::P1;
       }
       if constexpr (!F32) {
-        if (more) load(nxt);
+        if (more) load_span_chunks<F>(p0, p1, c, nxt);
       }
       if constexpr (F32 && S::SpanChain) {
         float2 dot[L][2];
@@ -835,7 +837,7 @@ inline void decode_fragment_paired(device const TableElem<F32> *table, device co
       seeds += GGUF_TABLE16_SPAN_SEEDS;
       s32 += GGUF_TABLE16_SPAN_SUMS;
       if constexpr (F32) {
-        if (more) load(cur);
+        if (more) load_span_chunks<F>(p0, p1, c, cur);
       } else if (more) {
 #pragma unroll
         for (uint nf = 0; nf < 2; ++nf) cur[nf][0] = nxt[nf][0], cur[nf][1] = nxt[nf][1];
@@ -847,30 +849,29 @@ inline void decode_fragment_paired(device const TableElem<F32> *table, device co
   const uint stride = p.out_stride, slots = 2 * splits;
   const uint column = p.out_offset + col_base + fm;
   device atomic_uint *counter = counters + (p.out_offset + tg.x * 32) / 32;
-  const auto slot = [&](uint r, uint s) {
-    return partials + ((ulong(r) * slots + s) * 8 + fn) * stride + column;
-  };
+  // Lane row r's slot s at ((r * slots + s) * 8 + fn) * stride + column, its second row `stride` on: the gate's
+  // split s in slot s, the up's in slot splits + s.
+  device SPLASH_COHERENT float *slot0 = partials + ulong(fn) * stride + column;
+  const ulong split_stride = 8 * ulong(stride);
   if (splits > 1) {
 #pragma unroll
     for (uint r = 0; r < L; ++r) {
-      device coherent(device) float *at_g = slot(r, tg.y);
-      at_g[0] = acc[r][0].x;
-      at_g[stride] = acc[r][0].y;
-      device coherent(device) float *at_u = slot(r, splits + tg.y);
-      at_u[0] = acc[r][1].x;
-      at_u[stride] = acc[r][1].y;
+      device SPLASH_COHERENT float *at_g = slot0 + (ulong(r) * slots + tg.y) * split_stride;
+      split_store(at_g, acc[r][0].x);
+      split_store(at_g + stride, acc[r][0].y);
+      device SPLASH_COHERENT float *at_u = slot0 + (ulong(r) * slots + splits + tg.y) * split_stride;
+      split_store(at_u, acc[r][1].x);
+      split_store(at_u + stride, acc[r][1].y);
     }
     if (!split_arrive_last(counter, splits, tid, arrival)) return;
 #pragma unroll
     for (uint r = 0; r < L; ++r) {
-      acc[r][0] = split_sum(acc[r][0], tg.y, splits, [&](uint s) {
-        device coherent(device) float *at = slot(r, s);
-        return float2(at[0], at[stride]);
-      });
-      acc[r][1] = split_sum(acc[r][1], tg.y, splits, [&](uint s) {
-        device coherent(device) float *at = slot(r, splits + s);
-        return float2(at[0], at[stride]);
-      });
+      device SPLASH_COHERENT const float *gate0 = slot0 + ulong(r) * slots * split_stride;
+      device SPLASH_COHERENT const float *up0 = gate0 + splits * split_stride;
+      acc[r][0] = float2(split_sum_strided(acc[r][0].x, tg.y, splits, gate0, split_stride),
+                         split_sum_strided(acc[r][0].y, tg.y, splits, gate0 + stride, split_stride));
+      acc[r][1] = float2(split_sum_strided(acc[r][1].x, tg.y, splits, up0, split_stride),
+                         split_sum_strided(acc[r][1].y, tg.y, splits, up0 + stride, split_stride));
     }
     split_release(counter, tid);
   }
@@ -922,7 +923,7 @@ kernel void decode_linear_gguf_prepare_f(device const bfloat *input [[buffer(0)]
   kernel void Name(device const bfloat *table [[buffer(0)]], device const float *sums [[buffer(1)]],       \
                    device uchar *w0 [[buffer(2)]], device uchar *w1 [[buffer(3)]],                          \
                    device uchar *meta [[buffer(4)]], device Out *out [[buffer(5)]],                         \
-                   device coherent(device) float *partials [[buffer(6)]],                                   \
+                   device SPLASH_COHERENT float *partials [[buffer(6)]],                                   \
                    device atomic_uint *counters [[buffer(7)]], device const bfloat *aux [[buffer(8)]],      \
                    constant GgufDecodeParams &p [[buffer(9)]], uint2 tg [[threadgroup_position_in_grid]],       \
                    uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],    \
@@ -954,7 +955,7 @@ QUANT_REGISTER_FORMATS(GGUF_SG_FORMAT)
   kernel void Name(device const float *table [[buffer(0)]], device const float *sums [[buffer(1)]],             \
                    device uchar *w0 [[buffer(2)]], device uchar *w1 [[buffer(3)]],                              \
                    device uchar *meta [[buffer(4)]], device Out *out [[buffer(5)]],                             \
-                   device coherent(device) float *partials [[buffer(6)]],                                       \
+                   device SPLASH_COHERENT float *partials [[buffer(6)]],                                       \
                    device atomic_uint *counters [[buffer(7)]], device const bfloat *aux [[buffer(8)]],          \
                    constant GgufDecodeParams &p [[buffer(9)]], uint2 tg [[threadgroup_position_in_grid]],       \
                    uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],        \
@@ -970,7 +971,7 @@ QUANT_REGISTER_FORMATS(GGUF_SG_FORMAT)
   kernel void Name(device const float *table [[buffer(0)]], device const float *sums [[buffer(1)]],             \
                    device uchar *g0 [[buffer(2)]], device uchar *g1 [[buffer(3)]], device uchar *gm [[buffer(4)]], \
                    device uchar *u0 [[buffer(5)]], device uchar *u1 [[buffer(6)]], device uchar *um [[buffer(7)]], \
-                   device bfloat *out [[buffer(8)]], device coherent(device) float *partials [[buffer(9)]],     \
+                   device bfloat *out [[buffer(8)]], device SPLASH_COHERENT float *partials [[buffer(9)]],     \
                    device atomic_uint *counters [[buffer(10)]], constant GgufDecodeParams &p [[buffer(11)]],    \
                    uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],         \
                    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {       \
@@ -1004,10 +1005,29 @@ QUANT_REGISTER_FORMATS(GGUF_SGF_FORMAT)
 // format picks the decode; every segment takes the same K splits.
 #define GGUF_SG_SEGMENT(i, w0, w1, m) \
   device uchar *w0 [[buffer(i)]], device uchar *w1 [[buffer(i + 1)]], device uchar *m [[buffer(i + 2)]]
+template <uint L> struct SgFusedFormat {
+  device const bfloat *table;
+  device const float *sums;
+  device uchar *w0, *w1, *meta;
+  device bfloat *out;
+  device SPLASH_COHERENT float *partials;
+  device atomic_uint *counters;
+  GgufDecodeParams q;
+  uint2 local;
+  uint tid, sg, lane;
+  threadgroup bfloat2 *lut;
+  threadgroup float2 *coefs;
+  threadgroup uint *arrival;
+  template <class F> void operator()(F) const {
+    quant_pair_table<F>(lut, tid, GGUF_REGISTER_THREADS);
+    gguf_sg::decode<F, L, EpNone>(table, sums, w0, w1, meta, out, partials, counters, out, q, local, tid, sg, lane,
+                                  lut, reinterpret_cast<threadgroup gguf_sg::Coef<F> *>(coefs), arrival);
+  }
+};
 template <uint L>
 inline void gguf_sg_fused(device const bfloat *table, device const float *sums, device uchar *w0a, device uchar *w1a,
                           device uchar *ma, device uchar *w0b, device uchar *w1b, device uchar *mb, device uchar *w0c,
-                          device uchar *w1c, device uchar *mc, device bfloat *out, device coherent(device) float *partials,
+                          device uchar *w1c, device uchar *mc, device bfloat *out, device SPLASH_COHERENT float *partials,
                           device atomic_uint *counters, constant GgufDecodeFusedParams &p, uint2 tg, uint tid, uint sg,
                           uint lane, threadgroup bfloat2 *lut, threadgroup float2 *coefs, threadgroup uint &arrival) {
   const uint t0 = p.cols[0] / GGUF_TILE_COLUMNS, t1 = t0 + p.cols[1] / GGUF_TILE_COLUMNS;
@@ -1017,19 +1037,14 @@ inline void gguf_sg_fused(device const bfloat *table, device const float *sums, 
   device uchar *meta = s == 0 ? ma : s == 1 ? mb : mc;
   const GgufDecodeParams q{p.input_size, p.splits, p.out_stride, p.offset[s], 0};
   const uint2 local(tg.x - (s == 0 ? 0 : s == 1 ? t0 : t1), tg.y);
-  quant_register_format_switch(p.fmt[s], [&](auto format) {
-    typedef decltype(format) F;
-    quant_pair_table<F>(lut, tid, GGUF_REGISTER_THREADS);
-    gguf_sg::decode<F, L, EpNone>(table, sums, w0, w1, meta, out, partials, counters, out, q, local,
-                                              tid, sg, lane, lut,
-                                              reinterpret_cast<threadgroup gguf_sg::Coef<F> *>(coefs), &arrival);
-  });
+  quant_register_format_switch(p.fmt[s], SgFusedFormat<L>{table, sums, w0, w1, meta, out, partials, counters, q, local,
+                                                         tid, sg, lane, lut, coefs, &arrival});
 }
 #define GGUF_SG_FUSED(L)                                                                                          \
   kernel void gguf_decode_sg_fused_l##L(                                                                   \
       device const bfloat *table [[buffer(0)]], device const float *sums [[buffer(1)]],                          \
       GGUF_SG_SEGMENT(2, w0a, w1a, ma), GGUF_SG_SEGMENT(5, w0b, w1b, mb), GGUF_SG_SEGMENT(8, w0c, w1c, mc),       \
-      device bfloat *out [[buffer(11)]], device coherent(device) float *partials [[buffer(12)]],                  \
+      device bfloat *out [[buffer(11)]], device SPLASH_COHERENT float *partials [[buffer(12)]],                  \
       device atomic_uint *counters [[buffer(13)]], constant GgufDecodeFusedParams &p [[buffer(14)]],                  \
       uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],                       \
       uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {                     \
@@ -1053,7 +1068,7 @@ GGUF_SG_FUSED(4)
   kernel void Name(device const float *table [[buffer(0)]], device const float *sums [[buffer(1)]],               \
                    GGUF_SG_SEGMENT(2, w0a, w1a, ma), GGUF_SG_SEGMENT(5, w0b, w1b, mb),                            \
                    GGUF_SG_SEGMENT(8, w0c, w1c, mc), device bfloat *out [[buffer(11)]],                           \
-                   device coherent(device) float *partials [[buffer(12)]],                                        \
+                   device SPLASH_COHERENT float *partials [[buffer(12)]],                                        \
                    device atomic_uint *counters [[buffer(13)]], constant GgufDecodeFusedParams &p [[buffer(14)]], \
                    uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],           \
                    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {         \

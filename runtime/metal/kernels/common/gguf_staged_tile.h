@@ -6,9 +6,9 @@
 #include "metal/kernels/common/mpp.h"
 #include <metal_stdlib>
 using namespace metal;
+// MPP alone (Metal 4): Apple7/8 run the MMA tiles of gguf_mma_tile.h instead (KernelCalibration::simdgroupMma).
 #if SPLASH_MPP
 using namespace mpp::tensor_ops;
-#endif
 
 // The staged tiles of kernels/shared/gguf_linear.metal and kernels/shared/moe_gguf.metal: dequantize the weights into
 // a half stage and run matmul2d on it, in the decode tile each simdgroup its own columns alone, in the prefill tile
@@ -308,3 +308,4 @@ inline void staged_accumulate_any(uint fmt, device bfloat *input, device uchar *
     staged_accumulate<F, Rows, Cols, KS>(input, w0, w1, meta, input_size, origin, stage, tl, simd_lane, sb, se, sf, acc);
   });
 }
+#endif // SPLASH_MPP

@@ -53,10 +53,7 @@ inline void short_convolution_row(device const bfloat *input, uint state_column,
   if (ulong(rows.first) + rows.rows > p.rows) return;
   device const bfloat *sequence = input + ulong(rows.first) * p.input_stride;
   const ulong column = state_column + c;
-  const auto at = [&](int t) -> bfloat {
-    return t >= 0 ? sequence[ulong(t) * p.input_stride + c]
-                  : state_in[ulong(kStateRows + t) * p.state_stride + column];
-  };
+  const WindowAt<bfloat> at{sequence, p.input_stride, c, state_in, kStateRows, p.state_stride, column};
   if (row < rows.rows) {
     if (p.captures_only) return;
     // The row's path and depth: a prompt's rows are a chain.

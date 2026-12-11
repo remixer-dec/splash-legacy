@@ -641,12 +641,16 @@ inline void quant_register_format_switch(uint format, Body body) {
 // quant_format_switch for a `format` among the three of `among`. With `among` function constants, a pipeline holds
 // only their paths, where quant_format_switch's holds every format's: the fused 32-row MMA decode kernel took 161 s
 // to compile with every format's path on an M2 Pro, 0.26 s with one format's and 1.1 s with three.
+template <class Body> struct QuantFormatAmong {
+  Body body;
+  uint3 among;
+  template <class F> void operator()(F f) const {
+    if (F::Id == among.x || F::Id == among.y || F::Id == among.z) body(f);
+  }
+};
 template <class Body>
 inline void quant_format_switch_among(uint format, uint3 among, Body body) {
-  quant_format_switch(format, [&](auto f) {
-    typedef decltype(f) F;
-    if (F::Id == among.x || F::Id == among.y || F::Id == among.z) body(f);
-  });
+  quant_format_switch(format, QuantFormatAmong<Body>{body, among});
 }
 
 // QUANT_FORMATS lists every format, by its kQuantFormats name, and so does the switch above; QUANT_REGISTER_FORMATS

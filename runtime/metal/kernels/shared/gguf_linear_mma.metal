@@ -7,11 +7,25 @@
 
 using namespace gguf_mma;
 
+// A decode tile's store of the element at row, destination column column0 + column: plus the residual, or a gate's
+// bf16(up) * silu(gate), from aux.
+template <GgufEpilogue Ep, class Out> struct DecodeMmaStore {
+  device Out *output;
+  device bfloat *aux;
+  uint out_stride, column0;
+  void operator()(uint row, uint column, float v) const {
+    const ulong o = ulong(row) * out_stride + column0 + column;
+    if constexpr (Ep == EpResidual) v += float(aux[o]);
+    if constexpr (Ep == EpUpWithGate) v = float(bfloat(v)) * splash_silu(float(aux[o]));
+    output[o] = Out(v);
+  }
+};
+
 // The decode kernels: grid (column tiles, K partitions), two simdgroups, as gguf_decode.
 template <class F, ushort Rows, GgufEpilogue Ep, class Out>
 kernel void gguf_decode_mma(device bfloat *input [[buffer(0)]], device uchar *w0 [[buffer(1)]], device uchar *w1 [[buffer(2)]],
                             device uchar *meta [[buffer(3)]], device Out *output [[buffer(4)]],
-                            device coherent(device) float *partials [[buffer(5)]], device atomic_uint *counters [[buffer(6)]],
+                            device SPLASH_COHERENT float *partials [[buffer(5)]], device atomic_uint *counters [[buffer(6)]],
                             device bfloat *aux [[buffer(7)]], constant GgufDecodeParams &p [[buffer(8)]],
                             uint2 group [[threadgroup_position_in_grid]], uint simd_lane [[thread_index_in_simdgroup]],
                             uint simd_group [[simdgroup_index_in_threadgroup]]) {
@@ -29,16 +43,11 @@ kernel void gguf_decode_mma(device bfloat *input [[buffer(0)]], device uchar *w0
                     group.y * per, (group.y + 1) * per, acc);
   store_sums<Rows>(acc, sgmatrix::lane_map(simd_lane), p.splits, group.y, partials,
                    counters + p.out_offset / GGUF_TILE_COLUMNS + group.x, p.out_stride, column0, thread_index, &arrival,
-                   [&](uint row, uint column, float v) {
-                     const ulong o = ulong(row) * p.out_stride + column0 + column;
-                     if constexpr (Ep == EpResidual) v += float(aux[o]);
-                     if constexpr (Ep == EpUpWithGate) v = float(bfloat(v)) * splash_silu(float(aux[o]));
-                     output[o] = Out(v);
-                   });
+                   DecodeMmaStore<Ep, Out>{output, aux, p.out_stride, column0});
 }
 template <class Out>
 using GgufDecodeMmaKernel = void(device bfloat *, device uchar *, device uchar *, device uchar *, device Out *,
-                                 device coherent(device) float *, device atomic_uint *, device bfloat *,
+                                 device SPLASH_COHERENT float *, device atomic_uint *, device bfloat *,
                                  constant GgufDecodeParams &, uint2, uint, uint);
 #define GGUF_DECODE_MMA(F, f, R, ep, Ep, Out)                                                                    \
   template [[host_name("gguf_decode_mma_" #f "_m" #R "_" #ep)]] kernel GgufDecodeMmaKernel<Out>                 \
@@ -66,7 +75,7 @@ constant uint kMmaFusedFormat2 [[function_constant(2)]];
   kernel void gguf_decode_mma_fused_m##R(device bfloat *input [[buffer(0)]], GGUF_SEGMENT(1, w0a, w1a, ma),      \
                                          GGUF_SEGMENT(4, w0b, w1b, mb), GGUF_SEGMENT(7, w0c, w1c, mc),            \
                                          device bfloat *output [[buffer(10)]],                                    \
-                                         device coherent(device) float *partials [[buffer(11)]],                  \
+                                         device SPLASH_COHERENT float *partials [[buffer(11)]],                  \
                                          device atomic_uint *counters [[buffer(12)]],                             \
                                          constant GgufDecodeFusedParams &p [[buffer(13)]],                        \
                                          uint2 group [[threadgroup_position_in_grid]],                            \
@@ -90,11 +99,23 @@ constant uint kMmaFusedFormat2 [[function_constant(2)]];
                           group.y * per, (group.y + 1) * per, acc);                                               \
     store_sums<R>(acc, sgmatrix::lane_map(simd_lane), p.splits, group.y, partials,                                \
                   counters + p.offset[s] / GGUF_TILE_COLUMNS + local, p.out_stride, column0, thread_index, &arrival, \
-                  [&](uint row, uint column, float v) { output[ulong(row) * p.out_stride + column0 + column] = bfloat(v); }); \
+                  DecodeMmaStore<EpNone, bfloat>{output, nullptr, p.out_stride, column0});                           \
   }
 GGUF_DECODE_MMA_FUSED(8) GGUF_DECODE_MMA_FUSED(16) GGUF_DECODE_MMA_FUSED(24) GGUF_DECODE_MMA_FUSED(32)
 #undef GGUF_DECODE_MMA_FUSED
 #undef GGUF_SEGMENT
+
+// A prefill tile's store of the element at row first + row, destination column column0 + column, through its
+// epilogue.
+template <GgufEpilogue Ep, class Out> struct PrefillMmaStore {
+  device Out *output;
+  device bfloat *aux;
+  uint stride, first, column0;
+  void operator()(uint row, uint column, float v) const {
+    const ulong o = ulong(first + row) * stride + column0 + column;
+    output[o] = gguf_epilogue<Ep, Out>(v, aux, o);
+  }
+};
 
 // The prefill kernels: grid (64-row tiles of the chunk, column tiles of the segment), four simdgroups; the residual
 // and gate kernels read aux at buffer 5, the plain one binds none (as gguf_prefill_*).
@@ -107,10 +128,7 @@ inline void gguf_prefill_mma(device bfloat *input, device uchar *w0, device ucha
   const uint first = group.x * kPrefillRows, rows = p.rows > first ? p.rows - first : 0;
   const uint origin = group.y * GGUF_TILE_COLUMNS;
   prefill_tile<F>(input + ulong(first) * p.input_size, w0, w1, meta, p.input_size, origin, rows, stage, tl, simd_lane,
-                  simd_group, [&](uint row, uint column, float v) {
-                    const ulong o = ulong(first + row) * stride + p.out_offset + origin + column;
-                    output[o] = gguf_epilogue<Ep, Out>(v, aux, o);
-                  });
+                  simd_group, PrefillMmaStore<Ep, Out>{output, aux, stride, first, p.out_offset + origin});
 }
 #define GGUF_PREFILL_MMA_BUFFERS(Out)                                                                              \
   device bfloat *input [[buffer(0)]], device uchar *w0 [[buffer(1)]], device uchar *w1 [[buffer(2)]],             \
@@ -166,7 +184,7 @@ QUANT_FORMATS(GGUF_PREFILL_MMA_LEADING_INPUTS)
 // with `aux` unused for plain projections.
 template <class F, GgufEpilogue Ep, class Out = bfloat>
 inline void gguf_prefill_mma_split(device bfloat *input, device uchar *w0, device uchar *w1, device uchar *meta,
-                                   device Out *output, device coherent(device) float *partials,
+                                   device Out *output, device SPLASH_COHERENT float *partials,
                                    device atomic_uint *counters, device bfloat *aux,
                                    constant GgufPrefillSplitParams &sp, uint3 group, uint simd_lane,
                                    uint simd_group, threadgroup half *stage, threadgroup half2 *tl,
@@ -177,18 +195,15 @@ inline void gguf_prefill_mma_split(device bfloat *input, device uchar *w0, devic
   const uint origin = group.y * GGUF_TILE_COLUMNS;
   const uint col_tiles = stride / GGUF_TILE_COLUMNS;
   const ulong tile_index = ulong(group.x) * col_tiles + p.out_offset / GGUF_TILE_COLUMNS + group.y;
-  device coherent(device) float *tile_partials =
+  device SPLASH_COHERENT float *tile_partials =
       partials + tile_index * ulong(sp.splits) * (kPrefillRows * GGUF_TILE_COLUMNS);
   prefill_tile_split<F>(input + ulong(first) * p.input_size, w0, w1, meta, p.input_size, origin, rows, sp.splits,
                         group.z, tile_partials, counters + tile_index, stage, tl, arrival, simd_lane, simd_group,
-                        [&](uint row, uint column, float v) {
-                          const ulong o = ulong(first + row) * stride + p.out_offset + origin + column;
-                          output[o] = gguf_epilogue<Ep, Out>(v, aux, o);
-                        });
+                        PrefillMmaStore<Ep, Out>{output, aux, stride, first, p.out_offset + origin});
 }
 #define GGUF_PREFILL_MMA_SPLIT(F, f, ep, Ep, Out)                                                                  \
   kernel void gguf_prefill_mma_split_##f##_##ep(                                                                   \
-      GGUF_PREFILL_MMA_BUFFERS(Out), device coherent(device) float *partials [[buffer(5)]],                        \
+      GGUF_PREFILL_MMA_BUFFERS(Out), device SPLASH_COHERENT float *partials [[buffer(5)]],                        \
       device atomic_uint *counters [[buffer(6)]], device bfloat *aux [[buffer(7)]],                                \
       constant GgufPrefillSplitParams &sp [[buffer(8)]], uint3 group [[threadgroup_position_in_grid]],             \
       uint simd_lane [[thread_index_in_simdgroup]], uint simd_group [[simdgroup_index_in_threadgroup]]) {          \

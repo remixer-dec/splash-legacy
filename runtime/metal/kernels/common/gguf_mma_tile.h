@@ -37,13 +37,17 @@ static_assert(GGUF_STAGED_STEP == kStep, "decode tiles split K like the staged t
 static_assert(GGUF_PREFILL_ROWS % kPrefillRows == 0, "prefill storage holds whole tiles");
 
 // One group of one column in MMA order: chunk c's element t of lo goes to 8 t + 2c, of hi to 8 t + 2c + 1.
+struct MmaStageColumn {
+  threadgroup half *dst;
+  void operator()(ushort c, half4 lo, half4 hi) const {
+#pragma unroll
+    for (ushort t = 0; t < 4; ++t) *reinterpret_cast<threadgroup half2 *>(dst + 8 * t + 2 * c) = half2(lo[t], hi[t]);
+  }
+};
 template <class F>
 inline void stage_group(typename F::Payload w, typename F::Meta meta, ushort j, threadgroup half2 *tl,
                         threadgroup half *dst) {
-  dequant32_chunks<F>(w, meta, j, tl, [&](ushort c, half4 lo, half4 hi) {
-#pragma unroll
-    for (ushort t = 0; t < 4; ++t) *reinterpret_cast<threadgroup half2 *>(dst + 8 * t + 2 * c) = half2(lo[t], hi[t]);
-  });
+  dequant32_chunks<F>(w, meta, j, tl, MmaStageColumn{dst});
 }
 
 // bf16 element j of four packed in v, as fp32.
@@ -100,6 +104,15 @@ inline void mma_group(thread uint2 (&v)[FM][2], A a, thread float2 (&acc)[FN][FM
   }
 }
 
+// mma_group's A: a lane's elements of fragment i at step j from a staged simdgroup's columns.
+struct StagedFragments {
+  threadgroup const half *stage;
+  sgmatrix::Lane l;
+  half2 operator()(uint i, uint j) const {
+    return *reinterpret_cast<threadgroup const half2 *>(stage + (8 * i + l.fm) * kStride + 8 * j + l.fn);
+  }
+};
+
 template <uint FM> inline void zero(thread float2 (&acc)[FN][FM]) {
 #pragma unroll
   for (uint i = 0; i < FN; ++i)
@@ -148,9 +161,7 @@ inline void accumulate(Input x, device uchar *w0, device uchar *w1, device uchar
     uint2 v[FM][2];
     load_inputs<FM>(x, input_size, step * kStep, l, v);
     simdgroup_barrier(mem_flags::mem_threadgroup);
-    mma_group<FM>(v, [&](uint i, uint j) {
-      return *reinterpret_cast<threadgroup const half2 *>(stage + (8 * i + l.fm) * kStride + 8 * j + l.fn);
-    }, acc);
+    mma_group<FM>(v, StagedFragments{stage, l}, acc);
     simdgroup_barrier(mem_flags::mem_threadgroup);
   }
 }
@@ -158,16 +169,27 @@ inline void accumulate(Input x, device uchar *w0, device uchar *w1, device uchar
 // accumulate in run-time format `fmt` (uniform per threadgroup), one of the three of `among`, after every thread of
 // the threadgroup fills its pair table. A pipeline holds only the paths of `among` where they are function constants
 // (quant_format_switch_among).
+template <uint FM> struct AccumulateAny {
+  device const bfloat *x;
+  device uchar *w0, *w1, *meta;
+  uint input_size, origin;
+  threadgroup half *stage;
+  threadgroup half2 *tl;
+  uint thread_index, threads, lane, step_begin, step_end;
+  thread float2 (&acc)[FN][FM];
+  template <class F> void operator()(F) const {
+    quant_pair_table<F>(tl, thread_index, threads);
+    accumulate<F, FM>(x, w0, w1, meta, input_size, origin, stage, tl, lane, step_begin, step_end, acc);
+  }
+};
 template <uint FM>
 inline void accumulate_any(uint fmt, uint3 among, device const bfloat *x, device uchar *w0, device uchar *w1,
                            device uchar *meta, uint input_size, uint origin, threadgroup half *stage,
                            threadgroup half2 *tl, uint thread_index, uint threads, uint lane, uint step_begin,
                            uint step_end, thread float2 (&acc)[FN][FM]) {
-  quant_format_switch_among(fmt, among, [&](auto format) {
-    typedef decltype(format) F;
-    quant_pair_table<F>(tl, thread_index, threads);
-    accumulate<F, FM>(x, w0, w1, meta, input_size, origin, stage, tl, lane, step_begin, step_end, acc);
-  });
+  quant_format_switch_among(fmt, among,
+                            AccumulateAny<FM>{x, w0, w1, meta, input_size, origin, stage, tl, thread_index, threads,
+                                              lane, step_begin, step_end, acc});
 }
 
 // A simdgroup's sums over every K partition, handed to store(row, column, sum), as gguf_store_sums: one partition
@@ -175,18 +197,17 @@ inline void accumulate_any(uint fmt, uint3 among, device const bfloat *x, device
 // them in split order.
 template <uint Rows, uint FM, class Store>
 inline void store_sums(thread float2 (&acc)[FN][FM], sgmatrix::Lane l, uint splits, uint split,
-                       device coherent(device) float *partials, device atomic_uint *counter, uint stride,
+                       device SPLASH_COHERENT float *partials, device atomic_uint *counter, uint stride,
                        uint column0, uint thread_index, threadgroup uint *arrival, Store store) {
   if (splits == 1) {
     elements(acc, l, store);
     return;
   }
-  const auto at = [&](uint s, uint row, uint column) { return (ulong(s) * Rows + row) * stride + column0 + column; };
-  elements(acc, l, [&](uint row, uint column, float v) { partials[at(split, row, column)] = v; });
+  // Split s's element (row, column) at (s * Rows + row) * stride + column0 + column.
+  device SPLASH_COHERENT float *first = partials + column0;
+  elements(acc, l, PartialWrite{first + ulong(split) * Rows * stride, stride});
   if (!split_arrive_last(counter, splits, thread_index, arrival)) return;
-  elements(acc, l, [&](uint row, uint column, float v) {
-    store(row, column, split_sum(v, split, splits, [&](uint s) { return partials[at(s, row, column)]; }));
-  });
+  elements(acc, l, SplitReduceWrite<Store>{store, first, stride, ulong(Rows) * stride, split, splits});
   split_release(counter, thread_index);
 }
 
@@ -207,6 +228,14 @@ inline PrefillHalf prefill_half(uint rows, uint half_m) {
   const uint live = first < rows ? min(rows - first, uint(kPrefillSimdgroupRows)) : 0;
   return {live, live != 0 && rows > kPrefillSimdgroupRows ? kPrefillSimdgroupRows - live : 0};
 }
+// write(row - shift, column, v) for rows from `shift` up to `live` of them alone.
+template <class Write> struct ShiftedRowsWrite {
+  Write write;
+  PrefillHalf h;
+  void operator()(uint row, uint col, float v) const {
+    if (row - h.shift < h.live) write(row - h.shift, col, v);  // a row before the shift wraps past live
+  }
+};
 // Writes the elements of `acc` through write(row, column, v), its rows from `shift` up to `live` of them alone, each
 // at its row less the shift; a full half without the guard.
 template <class Write>
@@ -216,9 +245,7 @@ inline void prefill_store(thread float2 (&acc)[FN][kPrefillSimdgroupRows / 8], s
     elements(acc, l, write);
     return;
   }
-  elements(acc, l, [&](uint row, uint col, float v) {
-    if (row - h.shift < h.live) write(row - h.shift, col, v);  // a row before the shift wraps past live
-  });
+  elements(acc, l, ShiftedRowsWrite<Write>{write, h});
 }
 
 // prefill_accumulate's K loop. With Live, a simdgroup with fewer than 32 live rows reads them alone
@@ -274,10 +301,7 @@ inline bool prefill_accumulate_rows(device const bfloat *x, device uchar *w0, de
         load_inputs<FM>(x, input_size, step * kStep, l, v);
       else
         load_live_inputs<FM>(x, input_size, step * kStep, l, live, v);
-      threadgroup const half *mine = buffer + half_n * kSimdgroupStage;
-      mma_group<FM>(v, [&](uint i, uint j) {
-        return *reinterpret_cast<threadgroup const half2 *>(mine + (8 * i + l.fm) * kStride + 8 * j + l.fn);
-      }, acc);
+      mma_group<FM>(v, StagedFragments{buffer + half_n * kSimdgroupStage, l}, acc);
     }
   }
   return owns;
@@ -315,9 +339,8 @@ inline void prefill_tile(device const bfloat *x, device uchar *w0, device uchar 
                              simd_group, acc))
     return;
   const uint half_n = simd_group & 1, half_m = simd_group >> 1;
-  prefill_store(acc, sgmatrix::lane_map(lane), prefill_half(rows, half_m), [&](uint row, uint col, float v) {
-    store(half_m * kPrefillSimdgroupRows + row, half_n * kColumns + col, v);
-  });
+  prefill_store(acc, sgmatrix::lane_map(lane), prefill_half(rows, half_m),
+                OffsetWrite<Store>{store, half_m * kPrefillSimdgroupRows, half_n * kColumns});
 }
 
 // One K partition `split` of `splits` of the 64x64 prefill tile: accumulates [split * per, (split + 1) * per),
@@ -326,7 +349,7 @@ inline void prefill_tile(device const bfloat *x, device uchar *w0, device uchar 
 template <class F, class Store>
 inline void prefill_tile_split(device const bfloat *x, device uchar *w0, device uchar *w1, device uchar *meta,
                                uint input_size, uint origin, uint rows, uint splits, uint split,
-                               device coherent(device) float *partials, device atomic_uint *counter,
+                               device SPLASH_COHERENT float *partials, device atomic_uint *counter,
                                threadgroup half *stage, threadgroup half2 *tl, threadgroup uint *arrival,
                                uint lane, uint simd_group, Store store) {
   constexpr uint FM = kPrefillSimdgroupRows / 8;
@@ -337,31 +360,23 @@ inline void prefill_tile_split(device const bfloat *x, device uchar *w0, device 
   const sgmatrix::Lane l = sgmatrix::lane_map(lane);
   const uint half_n = simd_group & 1, half_m = simd_group >> 1, thread_index = simd_group * 32 + lane;
   const PrefillHalf h = prefill_half(rows, half_m);
+  const uint row0 = half_m * kPrefillSimdgroupRows, column0 = half_n * kColumns;
+  const OffsetWrite<Store> tile_store{store, row0, column0};
   if (splits == 1) {
-    if (owns) {
-      prefill_store(acc, l, h, [&](uint row, uint col, float v) {
-        store(half_m * kPrefillSimdgroupRows + row, half_n * kColumns + col, v);
-      });
-    }
+    if (owns) prefill_store(acc, l, h, tile_store);
     return;
   }
-  const auto partial_at = [&](uint s, uint row, uint col) -> ulong {
-    return (ulong(s) * kPrefillRows + row) * GGUF_TILE_COLUMNS + col;
-  };
-  // Partials sit at the tile's rows, so a shifted half's at its stored rows alone.
-  if (owns) {
-    prefill_store(acc, l, h, [&](uint row, uint col, float v) {
-      partials[partial_at(split, half_m * kPrefillSimdgroupRows + row, half_n * kColumns + col)] = v;
-    });
-  }
+  // Split s's element (row, col) of the tile at (s * kPrefillRows + row) * GGUF_TILE_COLUMNS + col. Partials sit at
+  // the tile's rows, so a shifted half's at its stored rows alone.
+  device SPLASH_COHERENT float *first = partials + ulong(row0) * GGUF_TILE_COLUMNS + column0;
+  const ulong split_stride = ulong(kPrefillRows) * GGUF_TILE_COLUMNS;
+  if (owns) prefill_store(acc, l, h, PartialWrite{first + split * split_stride, GGUF_TILE_COLUMNS});
   // Every thread in the threadgroup enters the barrier even when half_m == 1 does not own rows.
   if (!split_arrive_last(counter, splits, thread_index, arrival)) return;
-  if (owns) {
-    prefill_store(acc, l, h, [&](uint row, uint col, float v) {
-      const uint trow = half_m * kPrefillSimdgroupRows + row, tcol = half_n * kColumns + col;
-      store(trow, tcol, split_sum(v, split, splits, [&](uint s) { return partials[partial_at(s, trow, tcol)]; }));
-    });
-  }
+  if (owns)
+    prefill_store(acc, l, h,
+                  SplitReduceWrite<OffsetWrite<Store>>{tile_store, first, GGUF_TILE_COLUMNS, split_stride, split,
+                                                       splits});
   split_release(counter, thread_index);
 }
 

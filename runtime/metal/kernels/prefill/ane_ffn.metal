@@ -209,6 +209,31 @@ inline void ane_ffn_row_scales(device uchar *a, device uchar *b, device uchar *c
 
 // A projection's planes a, b, c: an image tensor's plane0, plane1 and meta
 // (groups = inputs / 32). Each kernel runs the body of the dispatch's format.
+// The kernels' bodies in the dispatch's format.
+template <uint K> struct AneFfnWeightsFormat {
+  device uchar *a, *b, *c;
+  device const half *row_scale;
+  device char *output;
+  device half *scale;
+  device const float *sign;
+  constant AneFfnWeightParams *params;
+  uint2 tile;
+  uint simd_group, lane;
+  template <class F> void operator()(F) const {
+    ane_ffn_weight_rows<K, F>(a, b, c, row_scale, output, scale, sign, *params, tile, simd_group, lane);
+  }
+};
+template <uint K> struct AneFfnRowScaleFormat {
+  device uchar *a, *b, *c;
+  device half *row_scale;
+  device const float *sign;
+  constant AneFfnWeightParams *params;
+  uint tile, simd_group, lane;
+  template <class F> void operator()(F) const {
+    ane_ffn_row_scales<K, F>(a, b, c, row_scale, sign, *params, tile, simd_group, lane);
+  }
+};
+
 template <uint K>
 kernel void ane_ffn_weights_gguf(device uchar *a [[buffer(0)]], device uchar *b [[buffer(1)]],
     device uchar *c [[buffer(2)]], device const half *row_scale [[buffer(3)]], device char *output [[buffer(4)]],
@@ -216,18 +241,16 @@ kernel void ane_ffn_weights_gguf(device uchar *a [[buffer(0)]], device uchar *b 
     constant AneFfnWeightParams &params [[buffer(7)]],
     uint2 tile [[threadgroup_position_in_grid]], uint simd_group [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
-  quant_format_switch(params.format, [&](auto format) {
-    ane_ffn_weight_rows<K, decltype(format)>(a, b, c, row_scale, output, scale, sign, params, tile, simd_group, lane);
-  });
+  quant_format_switch(params.format, AneFfnWeightsFormat<K>{a, b, c, row_scale, output, scale, sign, &params, tile,
+                                                              simd_group, lane});
 }
 template <uint K>
 kernel void ane_ffn_row_scale_gguf(device uchar *a [[buffer(0)]], device uchar *b [[buffer(1)]],
     device uchar *c [[buffer(2)]], device half *row_scale [[buffer(3)]], device const float *sign [[buffer(4)]],
     constant AneFfnWeightParams &params [[buffer(5)]], uint tile [[threadgroup_position_in_grid]],
     uint simd_group [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-  quant_format_switch(params.format, [&](auto format) {
-    ane_ffn_row_scales<K, decltype(format)>(a, b, c, row_scale, sign, params, tile, simd_group, lane);
-  });
+  quant_format_switch(params.format,
+                      AneFfnRowScaleFormat<K>{a, b, c, row_scale, sign, &params, tile, simd_group, lane});
 }
 
 using AneFfnWeightsKernel = void(device uchar *, device uchar *, device uchar *, device const half *, device char *,

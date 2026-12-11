@@ -297,6 +297,11 @@ inline void gdn_fold_rows(thread float (&state)[RowsInFlight][4],
   }
 }
 
+// The element of a value head's state row value_dim at a lane's first of its four columns.
+template <uint HeadDim> inline ulong gdn_state_base(uint value_head, uint value_dim, uint lane) {
+  return (ulong(value_head) * HeadDim + value_dim) * HeadDim + lane * 4;
+}
+
 // Delta-rule recurrence over 128 state rows, four fp32 columns per lane.
 // RowsInFlight rows advance together to overlap their reductions and
 // arithmetic. The pending rows advance the incoming state to the committed
@@ -317,16 +322,12 @@ inline void gdn_decode_scan(device const State *state_in,
                             uint lane, uint simd_group) {
   constexpr uint Batches = HeadDim / kDecodeSimdgroups;
   static_assert(Batches % RowsInFlight == 0, "rows in flight tile the head");
-  const auto base = [&](uint batch, uint r) {
-    const uint value_dim = (batch + r) * kDecodeSimdgroups + simd_group;
-    return (ulong(value_head) * HeadDim + value_dim) * HeadDim + lane * 4;
-  };
   threadgroup const float *transformed =
       reinterpret_cast<threadgroup const float *>(shared.queries);
   float state[RowsInFlight][4];
   for (uint r = 0; r < RowsInFlight; ++r)
     for (uint i = 0; i < 4; ++i)
-      state[r][i] = float(state_in[base(0, r) + i]);
+      state[r][i] = float(state_in[gdn_state_base<HeadDim>(value_head, (0 + r) * kDecodeSimdgroups + simd_group, lane) + i]);
   for (uint batch = 0; batch < Batches; batch += RowsInFlight) {
     uint value_dim[RowsInFlight];
     for (uint r = 0; r < RowsInFlight; ++r)
@@ -336,11 +337,11 @@ inline void gdn_decode_scan(device const State *state_in,
     if (batch + RowsInFlight < Batches) {
       for (uint r = 0; r < RowsInFlight; ++r)
         for (uint i = 0; i < 4; ++i)
-          upcoming[r][i] = float(state_in[base(batch + RowsInFlight, r) + i]);
+          upcoming[r][i] = float(state_in[gdn_state_base<HeadDim>(value_head, (batch + RowsInFlight + r) * kDecodeSimdgroups + simd_group, lane) + i]);
     }
     for (uint r = 0; r < RowsInFlight; ++r)
       for (uint i = 0; i < 4; ++i)
-        state_out[base(batch, r) + i] = State(state[r][i]);
+        state_out[gdn_state_base<HeadDim>(value_head, (batch + r) * kDecodeSimdgroups + simd_group, lane) + i] = State(state[r][i]);
     // A tree lane's value of each of the batch's state rows, which the path
     // term of every row reads: the 16-row kernel reads it once a batch, which
     // the compiler leaves in the rows' loop beside the stores of their
@@ -678,25 +679,22 @@ inline void gdn_fold_phase(device const uchar *state, device uchar *fold,
                                                        ulong(layer) * params.codes_layer_bytes);
   device bfloat *scales =
       reinterpret_cast<device bfloat *>(codes + state_codec_scales_offset(ValueHeads * HeadDim, HeadDim));
-  const auto base = [&](uint value_dim) {
-    return (ulong(value_head) * HeadDim + value_dim) * HeadDim + lane * 4;
-  };
   for (uint batch = 0; batch < Batches; batch += RowsInFlight) {
     uint value_dim[RowsInFlight];
     float values[RowsInFlight][4];
     for (uint r = 0; r < RowsInFlight; ++r) {
       value_dim[r] = (batch + r) * kDecodeSimdgroups + simd_group;
       for (uint i = 0; i < 4; ++i)
-        values[r][i] = float(state_in[base(value_dim[r]) + i]);
+        values[r][i] = float(state_in[gdn_state_base<HeadDim>(value_head, value_dim[r], lane) + i]);
     }
     gdn_fold_rows<HeadDim, SPLASH_TARGET_VERIFY_ROWS, RowsInFlight>(values, pending, rows, value_dim, lane);
     for (uint r = 0; r < RowsInFlight; ++r)
       if (Exact)
-        *reinterpret_cast<device vec<State, 4> *>(reinterpret_cast<device State *>(codes) + base(value_dim[r])) =
+        *reinterpret_cast<device vec<State, 4> *>(reinterpret_cast<device State *>(codes) + gdn_state_base<HeadDim>(value_head, value_dim[r], lane)) =
             vec<State, 4>(float4(values[r][0], values[r][1], values[r][2], values[r][3]));
       else
-        state_code_quad<State>(values[r], codes + base(value_dim[r]),
-                               scales + base(value_dim[r]) / SPLASH_STATE_CODEC_BLOCK, lane);
+        state_code_quad<State>(values[r], codes + gdn_state_base<HeadDim>(value_head, value_dim[r], lane),
+                               scales + gdn_state_base<HeadDim>(value_head, value_dim[r], lane) / SPLASH_STATE_CODEC_BLOCK, lane);
   }
 }
 

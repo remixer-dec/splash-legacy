@@ -1,4 +1,5 @@
 #pragma once
+#include "metal/kernels/common/callbacks.h"
 #include "metal/kernels/common/quant_formats.h"
 
 // The GGUF tiles' dequantization (kernels/shared/gguf_linear.metal and kernels/shared/moe_gguf.metal, through
@@ -70,10 +71,14 @@ inline void dequant32_chunks(typename F::Payload w, typename F::Meta meta, ushor
   }
 }
 // The group into a stage column: chunk c's pairs 0, 1 at dst + 4c, pairs 2, 3 at dst + 16 + 4c.
+struct ChunkStage {
+  threadgroup half *dst;
+  __attribute__((always_inline)) void operator()(ushort c, half4 lo, half4 hi) const {
+    *((threadgroup half4 *)(dst + 4 * c)) = lo; *((threadgroup half4 *)(dst + 16 + 4 * c)) = hi;
+  }
+};
 template <class F, bool WideDirect = false>
 inline void dequant32(typename F::Payload w, typename F::Meta meta, ushort j, threadgroup half2 *tl,
                       threadgroup half *dst) {
-  dequant32_chunks<F, WideDirect>(w, meta, j, tl, [&](ushort c, half4 lo, half4 hi) __attribute__((always_inline)) {
-    *((threadgroup half4 *)(dst + 4 * c)) = lo; *((threadgroup half4 *)(dst + 16 + 4 * c)) = hi;
-  });
+  dequant32_chunks<F, WideDirect>(w, meta, j, tl, ChunkStage{dst});
 }

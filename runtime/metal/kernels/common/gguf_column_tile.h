@@ -58,11 +58,7 @@ inline void column_dot_rows(RowAt row_at, uint rows, uint input_size, device uch
         v[4 + c] = half4(tl[b.z], tl[b.w]);
       }
     } else {
-      dequant32_chunks<F>(w, m, ushort(g % F::MetaGroups), tl,
-                          [&](ushort c, half4 lo, half4 hi) __attribute__((always_inline)) {
-                            v[c] = lo;
-                            v[4 + c] = hi;
-                          });
+      dequant32_chunks<F>(w, m, ushort(g % F::MetaGroups), tl, ChunkRegisters{v});
     }
     if (g + 1 < g_end) {
       w = F::load(tw0 + ulong(g + 1) * QUANT_TILE_ROWS * F::P0, tw1 + ulong(g + 1) * QUANT_TILE_ROWS * F::P1);
@@ -97,8 +93,8 @@ template <class F, ushort Rows, bool Fp4Raw = false>
 inline void column_dot(device const bfloat *x, uint rows, uint input_size, device uchar *w0, device uchar *w1,
                        device uchar *meta, uint column, uint g_begin, uint g_end, threadgroup half2 *tl,
                        thread float (&sums)[Rows]) {
-  column_dot_rows<F, Rows, Fp4Raw>([&](uint r) { return x + ulong(r) * input_size; }, rows, input_size, w0, w1, meta, column,
-                           g_begin, g_end, tl, sums);
+  column_dot_rows<F, Rows, Fp4Raw>(RowsOf<bfloat>{x, input_size}, rows, input_size, w0, w1, meta, column, g_begin,
+                                   g_end, tl, sums);
 }
 
 // column_dot of each of the first `rows` rows on its own (at most Rows), a row's sum bitwise column_dot's, its input
@@ -137,16 +133,8 @@ inline void column_dot_pair(device const bfloat *x, uint rows, uint input_size, 
   typename F::Meta ma = F::loadMeta(tameta), mb = F::loadMeta(tbmeta);
   for (uint g = 0; g < groups; ++g) {
     half4 va[8], vb[8];
-    dequant32_chunks<F>(wa, ma, ushort(g % F::MetaGroups), tl,
-                        [&](ushort c, half4 lo, half4 hi) __attribute__((always_inline)) {
-                          va[c] = lo;
-                          va[4 + c] = hi;
-                        });
-    dequant32_chunks<F>(wb, mb, ushort(g % F::MetaGroups), tl,
-                        [&](ushort c, half4 lo, half4 hi) __attribute__((always_inline)) {
-                          vb[c] = lo;
-                          vb[4 + c] = hi;
-                        });
+    dequant32_chunks<F>(wa, ma, ushort(g % F::MetaGroups), tl, ChunkRegisters{va});
+    dequant32_chunks<F>(wb, mb, ushort(g % F::MetaGroups), tl, ChunkRegisters{vb});
     if (g + 1 < groups) {
       wa = F::load(ta0 + ulong(g + 1) * QUANT_TILE_ROWS * F::P0, ta1 + ulong(g + 1) * QUANT_TILE_ROWS * F::P1);
       wb = F::load(tb0 + ulong(g + 1) * QUANT_TILE_ROWS * F::P0, tb1 + ulong(g + 1) * QUANT_TILE_ROWS * F::P1);
@@ -180,14 +168,24 @@ inline void column_dot_pair(device const bfloat *x, uint rows, uint input_size, 
 }
 // column_dot in the run-time format `format` (uniform per threadgroup), for each format `formats` switches to, after
 // its pair table, which every thread of the threadgroup fills.
+template <ushort Rows> struct ColumnDotAny {
+  device const bfloat *x;
+  uint rows, input_size;
+  device uchar *w0, *w1, *meta;
+  uint column, g_begin, g_end;
+  threadgroup half2 *tl;
+  uint thread_index, threads;
+  thread float (&sums)[Rows];
+  template <class F> void operator()(F) const {
+    quant_pair_table<F>(tl, thread_index, threads);
+    column_dot<F, Rows>(x, rows, input_size, w0, w1, meta, column, g_begin, g_end, tl, sums);
+  }
+};
 template <ushort Rows, class Formats>
 inline void column_dot_any(uint format, device const bfloat *x, uint rows, uint input_size, device uchar *w0,
                            device uchar *w1, device uchar *meta, uint column, uint g_begin, uint g_end,
                            threadgroup half2 *tl, uint thread_index, uint threads, thread float (&sums)[Rows],
                            Formats formats) {
-  formats(format, [&](auto f) {
-    typedef decltype(f) F;
-    quant_pair_table<F>(tl, thread_index, threads);
-    column_dot<F, Rows>(x, rows, input_size, w0, w1, meta, column, g_begin, g_end, tl, sums);
-  });
+  formats(format, ColumnDotAny<Rows>{x, rows, input_size, w0, w1, meta, column, g_begin, g_end, tl, thread_index,
+                                     threads, sums});
 }

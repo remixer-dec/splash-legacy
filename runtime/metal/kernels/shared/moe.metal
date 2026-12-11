@@ -505,6 +505,18 @@ kernel void moe_combine_vec(
       uint4(as_type<uint2>(bfloat4(lo)), as_type<uint2>(bfloat4(hi)));
 }
 
+// moe_combine_convolution's window (WindowAt): the lane's rows in the threadgroup's combined rows, its state before.
+struct CombinedWindowAt {
+  threadgroup bfloat (*combined)[MOE_COMBINE_CONVOLUTION_CHANNELS];
+  uint channel;
+  device const bfloat *state;
+  int state_rows;
+  ulong state_stride, column;
+  bfloat operator()(int t) const {
+    return t >= 0 ? combined[t][channel] : state[ulong(state_rows + t) * state_stride + column];
+  }
+};
+
 // A verify step's combine and the short convolution of its rows
 // (MoeCombineConvolutionParams, ops::MoeCombineConvolution), what moe_combine
 // and then short_convolution's ROUNDED_SUM of its rows write, in one
@@ -547,9 +559,7 @@ kernel void moe_combine_convolution(
   if (!live) return;
   device const bfloat *state_in = SPLASH_LANE_BINDING(lane, state_in0, state_in1, state_in2, state_in3, state_in4,
                                                       state_in5, state_in6, state_in7);
-  const auto at = [&](int t) -> bfloat {
-    return t >= 0 ? combined[t][position.x] : state_in[ulong(kStateRows + t) * p.state_stride + column];
-  };
+  const CombinedWindowAt at{combined, position.x, state_in, kStateRows, p.state_stride, column};
   // The convolution's taps are static (p.heads 0): it reads no dynamic tap.
   short_convolution_output(at, taps, state_in, residual, output, p, c, packed, tree[packed].ancestors,
                            int(tree[packed].depth), combined[row][position.x]);

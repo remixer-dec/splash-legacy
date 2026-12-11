@@ -5,6 +5,74 @@
 
 constant constexpr uint GdnScanBlock = 16;
 
+// gdn_scan_prefill_phase's next block in registers: fetch loads a block's q, k, v, decay and beta, stage stores them
+// to the threadgroup's memory.
+template <uint KeyHeads, uint ValueHeads, uint HeadDim> struct GdnScanFetch {
+  device const bfloat *q, *k, *v;
+  device const float *decay;
+  device const bfloat *beta;
+  uint tokens, thread_index, key_head, value_head, row_base;
+  bfloat4 key_fetch[2][2], query_fetch[2][2], value_fetch[2];
+  float decay_fetch, beta_fetch;
+  void fetch(uint start) {
+    constexpr uint Rows = SPLASH_GDN_SCAN_STATE_ROWS;
+    constexpr uint Threads = SPLASH_GDN_SCAN_THREADS;
+    constexpr uint Block = GdnScanBlock;
+    for (uint n = 0; n < 2; ++n) {
+      const uint element = (n * Threads + thread_index) * 8;
+      const uint token = start + element / HeadDim;
+      if (token < tokens) {
+        const ulong base =
+            (ulong(token) * KeyHeads + key_head) * HeadDim + element % HeadDim;
+        for (uint h = 0; h < 2; ++h) {
+          key_fetch[n][h] = reinterpret_cast<device const bfloat4 *>(k + base)[h];
+          query_fetch[n][h] =
+              reinterpret_cast<device const bfloat4 *>(q + base)[h];
+        }
+      }
+    }
+    if (thread_index < 32) {
+      const uint element = thread_index * 8;
+      const uint token = start + element / Rows;
+      if (token < tokens) {
+        const ulong base = (ulong(token) * ValueHeads + value_head) * HeadDim +
+                           row_base + element % Rows;
+        for (uint h = 0; h < 2; ++h)
+          value_fetch[h] = reinterpret_cast<device const bfloat4 *>(v + base)[h];
+      }
+    }
+    if (thread_index < Block && start + thread_index < tokens) {
+      const uint gate = (start + thread_index) * ValueHeads + value_head;
+      decay_fetch = decay[gate];
+      beta_fetch = float(beta[gate]);
+    }
+  }
+  void stage(threadgroup bfloat *keys, threadgroup bfloat *queries, threadgroup bfloat *values,
+           threadgroup float *gates) const {
+    constexpr uint Threads = SPLASH_GDN_SCAN_THREADS;
+    constexpr uint Block = GdnScanBlock;
+    for (uint n = 0; n < 2; ++n) {
+      const uint element = (n * Threads + thread_index) * 8;
+      for (uint h = 0; h < 2; ++h) {
+        reinterpret_cast<threadgroup bfloat4 *>(keys + element)[h] =
+            key_fetch[n][h];
+        reinterpret_cast<threadgroup bfloat4 *>(queries + element)[h] =
+            query_fetch[n][h];
+      }
+    }
+    if (thread_index < 32) {
+      for (uint h = 0; h < 2; ++h) {
+        reinterpret_cast<threadgroup bfloat4 *>(values + thread_index * 8)[h] =
+            value_fetch[h];
+      }
+    }
+    if (thread_index < Block) {
+      gates[thread_index] = decay_fetch;
+      gates[Block + thread_index] = beta_fetch;
+    }
+  }
+};
+
 // One threadgroup carries SPLASH_GDN_SCAN_STATE_ROWS rows of a value head's
 // 128 x 128 recurrent state through the whole chunk in fp32, token by token:
 // S = d S; m = S k; S += k (v - m) beta; o = S q. State is the stored
@@ -54,71 +122,19 @@ inline void gdn_scan_prefill_phase(
         reinterpret_cast<device const vec<State, 4> *>(state_in + state_base)[c]);
   }
 
-  bfloat4 key_fetch[2][2] = {}, query_fetch[2][2] = {}, value_fetch[2] = {};
-  float decay_fetch = 0.0f, beta_fetch = 0.0f;
   // Registers for tokens at or past `tokens` keep their previous values and
   // are staged as they are: the compute loop stops at the chunk's token
   // count, so those slots are never read, and zeroing them would only add
   // instructions to the per-token chain.
-  auto fetch = [&](uint start) {
-    for (uint n = 0; n < 2; ++n) {
-      const uint element = (n * Threads + thread_index) * 8;
-      const uint token = start + element / HeadDim;
-      if (token < tokens) {
-        const ulong base =
-            (ulong(token) * KeyHeads + key_head) * HeadDim + element % HeadDim;
-        for (uint h = 0; h < 2; ++h) {
-          key_fetch[n][h] = reinterpret_cast<device const bfloat4 *>(k + base)[h];
-          query_fetch[n][h] =
-              reinterpret_cast<device const bfloat4 *>(q + base)[h];
-        }
-      }
-    }
-    if (thread_index < 32) {
-      const uint element = thread_index * 8;
-      const uint token = start + element / Rows;
-      if (token < tokens) {
-        const ulong base = (ulong(token) * ValueHeads + value_head) * HeadDim +
-                           row_base + element % Rows;
-        for (uint h = 0; h < 2; ++h)
-          value_fetch[h] = reinterpret_cast<device const bfloat4 *>(v + base)[h];
-      }
-    }
-    if (thread_index < Block && start + thread_index < tokens) {
-      const uint gate = (start + thread_index) * ValueHeads + value_head;
-      decay_fetch = decay[gate];
-      beta_fetch = float(beta[gate]);
-    }
-  };
-  auto stage = [&]() {
-    for (uint n = 0; n < 2; ++n) {
-      const uint element = (n * Threads + thread_index) * 8;
-      for (uint h = 0; h < 2; ++h) {
-        reinterpret_cast<threadgroup bfloat4 *>(keys + element)[h] =
-            key_fetch[n][h];
-        reinterpret_cast<threadgroup bfloat4 *>(queries + element)[h] =
-            query_fetch[n][h];
-      }
-    }
-    if (thread_index < 32) {
-      for (uint h = 0; h < 2; ++h) {
-        reinterpret_cast<threadgroup bfloat4 *>(values + thread_index * 8)[h] =
-            value_fetch[h];
-      }
-    }
-    if (thread_index < Block) {
-      gates[thread_index] = decay_fetch;
-      gates[Block + thread_index] = beta_fetch;
-    }
-  };
-
-  fetch(0);
-  stage();
+  GdnScanFetch<KeyHeads, ValueHeads, HeadDim> next{q, k, v, decay, beta, tokens, thread_index, key_head, value_head,
+                                                   row_base};
+  next.fetch(0);
+  next.stage(keys, queries, values, gates);
   threadgroup_barrier(mem_flags::mem_threadgroup);
   for (uint start = 0; start < tokens; start += Block) {
     const bool more = start + Block < tokens;
     if (more)
-      fetch(start + Block);
+      next.fetch(start + Block);
     const uint count = min(Block, tokens - start);
     for (uint t = 0; t < count; ++t) {
       const float d = gates[t], b = gates[Block + t];
@@ -153,7 +169,7 @@ inline void gdn_scan_prefill_phase(
     }
     if (more) {
       threadgroup_barrier(mem_flags::mem_threadgroup);
-      stage();
+      next.stage(keys, queries, values, gates);
       threadgroup_barrier(mem_flags::mem_threadgroup);
     }
   }

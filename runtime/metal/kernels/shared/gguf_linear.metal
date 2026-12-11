@@ -13,6 +13,9 @@
 #include "metal/kernels/common/gguf_segments.h"
 #include "metal/kernels/common/gguf_staged_tile.h"
 #include "metal/kernels/common/split_reduce.h"
+// MPP alone (Metal 4): Apple7/8 run gguf_linear_mma.metal, and neither the int8 tiles nor the one-pass gate/up
+// (KernelCalibration: kApple7Projection).
+#if SPLASH_MPP
 
 // A tile's sums over every K partition, handed to store(row, column, sum). One partition stores its own; more publish
 // fp32 partials [split][Rows][destination column] (kernels/common/split_reduce.h) and the last arriving partition adds
@@ -721,3 +724,4 @@ GGUF_DECODE_INT8_FORMAT(FmtPQ20, pq20)
 #undef GGUF_SEGMENT_INDEX
 #undef GGUF_SEGMENTS
 #undef GGUF_SEGMENT
+#endif // SPLASH_MPP

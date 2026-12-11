@@ -86,10 +86,8 @@ inline void block_residual_mix_convolve(device const bfloat *input, device const
   const int depth = int(tree[row].depth);
   for (uint channel = tid; channel < c.channels; channel += Threads) {
     const ulong column = c.state_column + channel;
-    const auto at = [&](int t) -> bfloat {
-      return t >= 0 ? sequence[ulong(t) * c.input_stride + channel]
-                    : state_in[ulong(int(SHORT_CONVOLUTION_STATE_ROWS) + t) * c.state_stride + column];
-    };
+    const WindowAt<bfloat> at{sequence, c.input_stride, channel, state_in, int(SHORT_CONVOLUTION_STATE_ROWS),
+                              c.state_stride, column};
     const bfloat own = sequence[ulong(row - rows.first) * c.input_stride + channel];
     // Static taps: the dynamic taps' slot is never read.
     short_convolution_output(at, taps, sequence, residual, current, c, channel, row, path, depth, own);

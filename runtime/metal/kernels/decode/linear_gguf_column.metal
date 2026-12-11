@@ -36,9 +36,25 @@ template <bool GateUp> struct Shared {
   float parts[GGUF_COLUMN_SPLITS][GateUp ? 2 : 1][GGUF_COLUMN_ROWS][32];
 };
 
+// project's column sums in format F: the tensor's into sums[0], a one-pass gate/up's up tensor's into sums[1].
+template <bool GateUp> struct ProjectFormat {
+  device const bfloat *input;
+  Planes planes, up;
+  uint rows, K, column, first, last, tid;
+  threadgroup half2 *table;
+  thread float (&sums)[GateUp ? 2 : 1][GGUF_COLUMN_ROWS];
+  template <class F> void operator()(F) const {
+    quant_pair_table<F>(table, tid, GGUF_COLUMN_THREADS);
+    column_dot<F, GGUF_COLUMN_ROWS>(input, rows, K, planes.w0, planes.w1, planes.meta, column, first, last, table,
+                                    sums[0]);
+    if constexpr (GateUp)
+      column_dot<F, GGUF_COLUMN_ROWS>(input, rows, K, up.w0, up.w1, up.meta, column, first, last, table, sums[1]);
+  }
+};
+
 template <GgufEpilogue Ep, bool GateUp, class Out>
 inline void project(device const bfloat *input, Planes planes, Planes up, device const bfloat *aux,
-                    device Out *output, device coherent(device) float *partials, device atomic_uint *counters,
+                    device Out *output, device SPLASH_COHERENT float *partials, device atomic_uint *counters,
                     const GgufColumnParams p, uint tile, uint split, uint sg, uint lane,
                     threadgroup Shared<GateUp> &shared) {
   constexpr ushort Rows = GGUF_COLUMN_ROWS, Tensors = GateUp ? 2 : 1;
@@ -49,14 +65,8 @@ inline void project(device const bfloat *input, Planes planes, Planes up, device
              last = begin + (sg + 1) * (end - begin) / GGUF_COLUMN_SPLITS;
   const uint column = tile * GGUF_COLUMN_COLUMNS + lane;
   float sums[Tensors][Rows];
-  fused_formats()(p.format, [&](auto f) {
-    typedef decltype(f) F;
-    quant_pair_table<F>(shared.table, tid, GGUF_COLUMN_THREADS);
-    column_dot<F, Rows>(input, p.rows, K, planes.w0, planes.w1, planes.meta, column, first, last, shared.table,
-                        sums[0]);
-    if constexpr (GateUp)
-      column_dot<F, Rows>(input, p.rows, K, up.w0, up.w1, up.meta, column, first, last, shared.table, sums[1]);
-  });
+  fused_formats()(p.format,
+                  ProjectFormat<GateUp>{input, planes, up, p.rows, K, column, first, last, tid, shared.table, sums});
 #pragma unroll
   for (ushort t = 0; t < Tensors; ++t)
 #pragma unroll
@@ -76,14 +86,16 @@ inline void project(device const bfloat *input, Planes planes, Planes up, device
   if (p.splits > 1) {
     // Partials [split][row][column], a gate/up's the gate's columns then the up's at out_stride on; the last
     // partition to arrive adds them in split order (kernels/common/split_reduce.h).
+    // Split s's partial of tensor t, row r at (s * p.rows + r) * width + t * p.out_stride + destination.
     const uint width = Tensors * p.out_stride;
-    const auto at = [&](uint s, uint t, uint r) { return (ulong(s) * p.rows + r) * width + t * p.out_stride + destination; };
+    const ulong split_stride = ulong(p.rows) * width;
+    device SPLASH_COHERENT float *partial0 = partials + destination;
 #pragma unroll
     for (ushort t = 0; t < Tensors; ++t)
 #pragma unroll
       for (ushort r = 0; r < Rows; ++r) {
         if (r >= p.rows) break;
-        partials[at(split, t, r)] = sums[t][r];
+        split_store(partial0 + split * split_stride + ulong(r) * width + t * p.out_stride, sums[t][r]);
       }
     device atomic_uint *counter = counters + p.out_offset / GGUF_COLUMN_COLUMNS + tile;
     if (!split_arrive_last_simdgroup(counter, p.splits, lane)) return;
@@ -92,7 +104,8 @@ inline void project(device const bfloat *input, Planes planes, Planes up, device
 #pragma unroll
       for (ushort r = 0; r < Rows; ++r) {
         if (r >= p.rows) break;
-        sums[t][r] = split_sum(sums[t][r], split, p.splits, [&](uint s) { return partials[at(s, t, r)]; });
+        sums[t][r] = split_sum_strided(sums[t][r], split, p.splits, partial0 + ulong(r) * width + t * p.out_stride,
+                                       split_stride);
       }
     split_release(counter, lane);
   }
@@ -112,6 +125,40 @@ inline void project(device const bfloat *input, Planes planes, Planes up, device
 // bit for bit) for each stream s = 0..3 over the tile's 32 output columns,
 // accumulating normalized * sigmoid(bf16(gate)) into registers and writing the
 // stream mean directly to `output` with zero gate DRAM traffic.
+// project_hyper_mix's streams in format F.
+struct HyperMixFormat {
+  device const bfloat *input;
+  Planes planes;
+  device const bfloat *normalized;
+  GgufColumnParams p;
+  uint K, first, last, hidden, out_col, sg, lane, tid;
+  threadgroup Shared<false> *shared;
+  thread float *mix_sum;
+  template <class F> void operator()(F) const {
+    constexpr ushort Rows = GGUF_COLUMN_ROWS;
+    quant_pair_table<F>(shared->table, tid, GGUF_COLUMN_THREADS);
+    for (uint stream = 0; stream < HYPER_CONNECTION_MAXIMUM_STREAMS; ++stream) {
+      const uint column = stream * hidden + out_col;
+      float sums[Rows];
+      column_dot<F, Rows>(input, p.rows, K, planes.w0, planes.w1, planes.meta, column, first, last, shared->table,
+                          sums);
+      if (stream > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma unroll
+      for (ushort r = 0; r < Rows; ++r) shared->parts[sg][0][r][lane] = sums[r];
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (!sg) {
+#pragma unroll
+        for (ushort r = 0; r < Rows; ++r) {
+          if (r >= p.rows) break;
+          float total = 0.0f;
+          for (uint s = 0; s < GGUF_COLUMN_SPLITS; ++s) total += shared->parts[s][0][r][lane];
+          const ulong norm_at = ulong(r) * p.out_stride + column;
+          mix_sum[r] = hyper_mix_accum(mix_sum[r], float(normalized[norm_at]), float(bfloat(total)));
+        }
+      }
+    }
+  }
+};
 inline void project_hyper_mix(device const bfloat *input, Planes planes, device const bfloat *normalized,
                               device bfloat *output, const GgufColumnParams p, uint tile, uint sg, uint lane,
                               threadgroup Shared<false> &shared) {
@@ -123,30 +170,8 @@ inline void project_hyper_mix(device const bfloat *input, Planes planes, device 
   float mix_sum[Rows];
 #pragma unroll
   for (ushort r = 0; r < Rows; ++r) mix_sum[r] = 0.0f;
-  fused_formats()(p.format, [&](auto f) {
-    typedef decltype(f) F;
-    quant_pair_table<F>(shared.table, tid, GGUF_COLUMN_THREADS);
-    for (uint stream = 0; stream < HYPER_CONNECTION_MAXIMUM_STREAMS; ++stream) {
-      const uint column = stream * hidden + out_col;
-      float sums[Rows];
-      column_dot<F, Rows>(input, p.rows, K, planes.w0, planes.w1, planes.meta, column, first, last, shared.table,
-                          sums);
-      if (stream > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
-#pragma unroll
-      for (ushort r = 0; r < Rows; ++r) shared.parts[sg][0][r][lane] = sums[r];
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      if (!sg) {
-#pragma unroll
-        for (ushort r = 0; r < Rows; ++r) {
-          if (r >= p.rows) break;
-          float total = 0.0f;
-          for (uint s = 0; s < GGUF_COLUMN_SPLITS; ++s) total += shared.parts[s][0][r][lane];
-          const ulong norm_at = ulong(r) * p.out_stride + column;
-          mix_sum[r] = hyper_mix_accum(mix_sum[r], float(normalized[norm_at]), float(bfloat(total)));
-        }
-      }
-    }
-  });
+  fused_formats()(p.format, HyperMixFormat{input, planes, normalized, p, K, first, last, hidden, out_col, sg, lane,
+                                            tid, &shared, mix_sum});
   if (sg) return;
 #pragma unroll
   for (ushort r = 0; r < Rows; ++r) {
@@ -164,7 +189,7 @@ inline void project_hyper_mix(device const bfloat *input, Planes planes, device 
   device const bfloat *input [[buffer(0)]], device uchar *w0 [[buffer(1)]], device uchar *w1 [[buffer(2)]],   \
       device uchar *meta [[buffer(3)]]
 #define GGUF_COLUMN_SPLIT_ARGS(i)                                                                              \
-  device coherent(device) float *partials [[buffer(i)]], device atomic_uint *counters [[buffer(i + 1)]]
+  device SPLASH_COHERENT float *partials [[buffer(i)]], device atomic_uint *counters [[buffer(i + 1)]]
 #define GGUF_COLUMN_THREAD_ARGS                                                                                \
   uint2 group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],                    \
       uint lane [[thread_index_in_simdgroup]]

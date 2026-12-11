@@ -46,6 +46,11 @@ struct MixRowShared {
 // over the simdgroups in order by thread 0, which hands the total to
 // `finish` and parks what it returns at `parked`; every thread past the
 // second barrier. `partials` holds this reduction's slot a simdgroup.
+// mix_row_reduce's finish of a row's sum of squares over `hidden` columns: its inverse RMS.
+struct RmsInverseOfTotal {
+  uint hidden;
+  float operator()(float total) const { return rsqrt(total / hidden + kRmsEpsilon); }
+};
 template <class Finish>
 inline void mix_row_reduce(float sum, threadgroup float *partials, threadgroup float *parked, uint tid, uint lane,
                            uint sg, Finish finish) {
@@ -136,7 +141,7 @@ __attribute__((noinline)) void mix_row_norm_outputs(BlockResidualMixRow<Current>
     }
     mix_row_reduce(squares, shared.partials + (kRowStates + kRowQueries * kRowStates + q) * kRowSimdgroups,
                    &shared.output_inverse[q], tid, lane, sg,
-                   [&](float total) { return rsqrt(total / p.hidden + kRmsEpsilon); });
+                   RmsInverseOfTotal{p.hidden});
   }
   device const float *norms[kRowNorms] = {norm0, norm1, norm2};
   device bfloat *outputs[kRowNorms] = {output0, output1, output2};

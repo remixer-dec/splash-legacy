@@ -2,6 +2,8 @@
 #pragma clang fp reassociate(off)
 #include "metal/kernels/common/moe_gguf_expert_tile.h"
 #include "metal/kernels/common/softcapped_swiglu.h"
+// The staged expert passes (MPP, Metal 4): Apple7/8 run moe_gguf_mma.metal instead (selectMoe).
+#if SPLASH_MPP
 
 // An expert pass decodes its tensors' formats alone, function constants 0 and 1 for the down pass (routed, shared) and
 // 0-3 for the gate/up pass (ops/MoE.cpp: each once in ascending order, the last repeated past them): the GPU compiler
@@ -313,3 +315,4 @@ template [[host_name("moe_expert_gguf_m8k2_gate_up_s0_softcap4_25")]] kernel Moe
     moe_expert_gguf_gate_up<8, 1, 0, SoftcappedSwiglu<4, 25>, 2>;
 template [[host_name("moe_expert_gguf_m8k2_gate_up_mixed_s0_softcap4_25")]] kernel MoeExpertGgufGateUpKernel
     moe_expert_gguf_gate_up<8, 2, 0, SoftcappedSwiglu<4, 25>, 2>;
+#endif // SPLASH_MPP

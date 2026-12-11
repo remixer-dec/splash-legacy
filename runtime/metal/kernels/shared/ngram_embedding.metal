@@ -5,6 +5,7 @@
 #include "metal/kernels/common/lane_bindings.h"
 #include "metal/kernels/common/rms_inverse.h"
 #include "metal/kernels/common/verify_tree.h"
+#include "metal/kernels/common/callbacks.h"
 
 #include <metal_stdlib>
 
@@ -121,9 +122,7 @@ kernel void ngram_embedding_conv(device const bfloat *input [[buffer(0)]],
   device const bfloat *sequence = input + ulong(rows.first) * width;
   device const bfloat *history_in = SPLASH_LANE_BINDING(s, history_in0, history_in1, history_in2, history_in3, history_in4, history_in5, history_in6, history_in7);
   const int history = int((p.taps - 1) * p.dilation);
-  const auto at = [&](int t) -> float {
-    return t >= 0 ? float(sequence[ulong(t) * width + c]) : float(history_in[ulong(history + t) * width + c]);
-  };
+  const WindowAt<float> at{sequence, width, c, history_in, history, width, c};
   if (row < rows.rows) {
     // The row's path and depth: a prompt's rows are a chain.
     const uint packed = rows.first + row;

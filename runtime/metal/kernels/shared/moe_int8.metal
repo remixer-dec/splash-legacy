@@ -7,6 +7,8 @@
 
 #include <metal_stdlib>
 using namespace metal;
+// The int8 tile is MPP alone (Metal 4); Apple7/8 run no int8 passes (kApple7Projection.prefillInt8).
+#if SPLASH_MPP
 
 // Copies each grouped row's codes and scales from its chunk row's, so every expert tile is a dense matrix of its
 // live rows. Threadgroup (tile, part) copies the part's 256 codes of the tile's rows, sixteen rows at once, each
@@ -80,3 +82,4 @@ MOE_EXPERT_INT8(GGUF_FMT_AF5G64, af5g64, 1, "")
 MOE_EXPERT_INT8(GGUF_FMT_AF4G64, af4g64, 2, "_s2")
 MOE_EXPERT_INT8(GGUF_FMT_AF5G64, af5g64, 2, "_s2")
 #undef MOE_EXPERT_INT8
+#endif // SPLASH_MPP

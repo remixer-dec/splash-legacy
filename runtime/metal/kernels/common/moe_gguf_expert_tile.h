@@ -2,6 +2,9 @@
 #include "metal/kernels/common/gguf_column_tile.h"
 #include "metal/kernels/common/gguf_staged_tile.h"
 #include "metal/kernels/common/moe_expert_slab.h"
+#include "metal/kernels/common/mpp.h"
+// On the staged tile (MPP, Metal 4) alone: Apple7/8 run the expert passes of moe_gguf_mma.metal instead.
+#if SPLASH_MPP
 
 // The column tile of an expert pass (moe_column_tile below): each lane's sums of one column over the live rows, in
 // the run-time format `format` among those `formats` switches to. Out of line, as the gate/up pass's moe_gate_up_column
@@ -133,3 +136,4 @@ inline void moe_gguf_expert_tile(device bfloat *input, device const MoeTileDescr
   };
   moe_live_rows<Rows>(tile.rows, run);
 }
+#endif // SPLASH_MPP

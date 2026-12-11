@@ -234,6 +234,26 @@ NORM_RMS_STAGED(norm_rms_staged_f32, packed_float4)
 // values. No additional dispatch is needed. The table takes a simdgroup per
 // 64-column span, so the first chunk's span pairs are loaded (L2-hot input,
 // weights) alongside the reduction's columns.
+// norm_rms_table's input and weight pairs of a chunk's spans from column `begin`, zero past the width.
+template <uint Spans, bool Clamped, class W>
+inline void load_norm_spans(device const bfloat *row_input, device const W *weight, uint width, uint begin, uint sg,
+                            uint lane, thread bfloat2 (&in)[Spans], thread vec<W, 2> (&w)[Spans]) {
+  for (uint j = 0; j < Spans; ++j) {
+    const uint k = begin + (sg + 8 * j) * 64 + lane * 2;
+    if (Clamped) {
+      // As load_norm_chunk's: the pair is loaded at a clamped column.
+      const uint at = min(k, width - 2);
+      const bfloat2 iv = bfloat2(row_input[at], row_input[at + 1]);
+      const vec<W, 2> wv = vec<W, 2>(weight[at], weight[at + 1]);
+      in[j] = k < width ? iv : bfloat2(bfloat(0.0f));
+      w[j] = k < width ? wv : vec<W, 2>(W(0.0f));
+    } else {
+      in[j] = k < width ? bfloat2(row_input[k], row_input[k + 1]) : bfloat2(bfloat(0.0f));
+      w[j] = k < width ? vec<W, 2>(weight[k], weight[k + 1]) : vec<W, 2>(W(0.0f));
+    }
+  }
+}
+
 template <class Table, class W>
 inline void norm_rms_table(device const bfloat *input, device const W *weight,
                            device bfloat *output, device typename Table::Elem *table, device float *sums,
@@ -262,27 +282,11 @@ inline void norm_rms_table(device const bfloat *input, device const W *weight,
   load_norm_chunk<bfloat, Clamped>(row_input, width, 0, tid, x);
   bfloat2 in[Spans];
   vec<W, 2> w[Spans];
-  const auto load_spans = [&](uint begin) {
-    for (uint j = 0; j < Spans; ++j) {
-      const uint k = begin + (sg + 8 * j) * 64 + lane * 2;
-      if (Clamped) {
-        // As load_norm_chunk's: the pair is loaded at a clamped column.
-        const uint at = min(k, width - 2);
-        const bfloat2 iv = bfloat2(row_input[at], row_input[at + 1]);
-        const vec<W, 2> wv = vec<W, 2>(weight[at], weight[at + 1]);
-        in[j] = k < width ? iv : bfloat2(bfloat(0.0f));
-        w[j] = k < width ? wv : vec<W, 2>(W(0.0f));
-      } else {
-        in[j] = k < width ? bfloat2(row_input[k], row_input[k + 1]) : bfloat2(bfloat(0.0f));
-        w[j] = k < width ? vec<W, 2>(weight[k], weight[k + 1]) : vec<W, 2>(W(0.0f));
-      }
-    }
-  };
-  load_spans(0);
+  load_norm_spans<Spans, Clamped>(row_input, weight, width, 0, sg, lane, in, w);
   const float inverse = rms_inverse_of(x, row_input, width, reductions, tid, lane, sg);
   for (uint begin = 0; begin < width; begin += kNormChunk) {
     if (begin)
-      load_spans(begin);
+      load_norm_spans<Spans, Clamped>(row_input, weight, width, begin, sg, lane, in, w);
     for (uint j = 0; j < Spans; ++j) {
       const uint k = begin + (sg + 8 * j) * 64 + lane * 2;
       if (k >= width)

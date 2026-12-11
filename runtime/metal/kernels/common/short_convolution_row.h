@@ -2,6 +2,7 @@
 
 #include "metal/abi/ShortConvolution.h"
 #include "metal/kernels/common/verify_tree.h"
+#include "metal/kernels/common/callbacks.h"
 
 #include <metal_stdlib>
 
