@@ -281,6 +281,30 @@ inline void relative_attention_prepare_phase(
 // matmul2d takes them.
 constexpr uint relative_attention_matmul_rows(uint fused) { return (fused + 7) / 8 * 8; }
 
+// The pages a tile's history split `split` of `splits` reads, as the split,
+// the reduce and the single pass derive them: the balanced partition of the
+// pages from its window's first (splash_attention_first_page, from its first
+// row's position or a tree's anchor's) to its last row's, the split's run
+// [begin, end), empty past the pages, and the runs that hold pages
+// (`written`), whose partials a combine reads.
+struct RelativeAttentionPages {
+  uint begin;
+  uint end;
+  uint written;
+};
+
+template <uint Window>
+inline RelativeAttentionPages relative_attention_pages(uint first_position, uint active_rows, bool tree, uint anchor,
+                                                       uint splits, uint split) {
+  const uint pages = splash_attention_pages(first_position + active_rows);
+  uint first_page = 0;
+  if constexpr (Window != 0)
+    first_page = splash_attention_first_page<Window>(splash_attention_window_position(tree, anchor, first_position));
+  const uint per_split = splash_attention_pages_per_split(pages - first_page, splits);
+  const uint begin = first_page + split * per_split;
+  return {begin, min(pages, begin + per_split), (pages - first_page + per_split - 1) / per_split};
+}
+
 #if SPLASH_MPP
 // A softmax lane's bias: its fused row's relative states, in registers for
 // the tile's whole page loop, the layer's table, and the row's position. Each
@@ -507,30 +531,6 @@ inline void relative_attention_page(
         reinterpret_cast<device const float4 *>(key_scales), reinterpret_cast<device const float4 *>(value_scales),
         token_start, visible_tokens, committed_tokens, active_rows, tree, anchor, ancestors, depth, relative,
         bias_min, bias_span, thread_index);
-}
-
-// The pages a tile's history split `split` of `splits` reads, as the split,
-// the reduce and the single pass derive them: the balanced partition of the
-// pages from its window's first (splash_attention_first_page, from its first
-// row's position or a tree's anchor's) to its last row's, the split's run
-// [begin, end), empty past the pages, and the runs that hold pages
-// (`written`), whose partials a combine reads.
-struct RelativeAttentionPages {
-  uint begin;
-  uint end;
-  uint written;
-};
-
-template <uint Window>
-inline RelativeAttentionPages relative_attention_pages(uint first_position, uint active_rows, bool tree, uint anchor,
-                                                       uint splits, uint split) {
-  const uint pages = splash_attention_pages(first_position + active_rows);
-  uint first_page = 0;
-  if constexpr (Window != 0)
-    first_page = splash_attention_first_page<Window>(splash_attention_window_position(tree, anchor, first_position));
-  const uint per_split = splash_attention_pages_per_split(pages - first_page, splits);
-  const uint begin = first_page + split * per_split;
-  return {begin, min(pages, begin + per_split), (pages - first_page + per_split - 1) / per_split};
 }
 
 // splash_paged_attention_tile with the bias, over a split's nonempty run of
