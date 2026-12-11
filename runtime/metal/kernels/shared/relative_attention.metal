@@ -75,6 +75,26 @@ RELATIVE_ATTENTION_PREPARE(relative_attention_bf16_prepare_scaled, 24, 8, 128, t
 #undef SPLASH_PREPARE_VAL_TILE_bfloat
 #undef SPLASH_PREPARE_VAL_TILE_int8_t
 
+// The register tile's store of a split (relative_attention_register_loop's `store`): the tile's running output to
+// `own` [fused row][dimension], its statistics to its slot's.
+template <uint M, uint HeadDim> struct RelativeSplitPublish {
+  device float *own, *statistics;
+  ulong slot;
+  threadgroup float *row_max, *row_sum;
+  uint thread_index;
+  template <class Running> void operator()(thread Running &running, bool) const {
+    for (ushort index = 0; index < running.get_capacity(); ++index) {
+      const uint2 coordinates = running.get_multidimensional_index(index);
+      if (coordinates.y < M)
+        own[coordinates.y * HeadDim + coordinates.x] = running[index];
+    }
+    if (thread_index < M) {
+      statistics[(slot * M + thread_index) * 2] = row_max[thread_index];
+      statistics[(slot * M + thread_index) * 2 + 1] = row_sum[thread_index];
+    }
+  }
+};
+
 // Split: KV heads vary first, then the dispatch's tiles, then history splits,
 // as splash_attention_split_phase's; a tile reads its fused rows' relative
 // states from the states' staging at its queries' place.
@@ -106,23 +126,14 @@ inline void relative_attention_split_phase(
   device float *own = partials + slot * M * HeadDim;
   constexpr uint Rows = SPLASH_ATTENTION_TILE_ROWS;
   if constexpr (RegisterTile) {
-    const auto publish = [&](thread auto &running, bool) {
-      for (ushort index = 0; index < running.get_capacity(); ++index) {
-        const uint2 coordinates = running.get_multidimensional_index(index);
-        if (coordinates.y < M)
-          own[coordinates.y * HeadDim + coordinates.x] = running[index];
-      }
-      if (thread_index < M) {
-        statistics[(slot * M + thread_index) * 2] = row_max[thread_index];
-        statistics[(slot * M + thread_index) * 2 + 1] = row_sum[thread_index];
-      }
-    };
+    const RelativeSplitPublish<M, HeadDim> publish{own, statistics, slot, row_max, row_sum, thread_index};
     device const float *states = relative_states + tile.offset / HeadDim * SPLASH_RELATIVE_ATTENTION_STATES;
     const SplashAttentionTree path = splash_attention_tree(params, sequence, rows, tree, tile.first_position);
     relative_attention_register_loop<KVHeads, QueryHeadsPerKVHead, Rows, HeadDim, Window, CacheElement>(
         queries + tile.offset, states, relative_bias, page_table, params.kv, kv_head, tile.first_position,
         tile.active_rows, run, scores, row_max, row_sum, path, thread_index, publish);
   } else {
+#if SPLASH_MPP
     relative_attention_page_loop<KVHeads, QueryHeadsPerKVHead, Rows, HeadDim, Window, CacheElement, Int8Queries, true>(
         queries + tile.offset, reinterpret_cast<device int8_t *>(own),
         relative_states + tile.offset / HeadDim * SPLASH_RELATIVE_ATTENTION_STATES, relative_bias, page_table,
@@ -137,6 +148,7 @@ inline void relative_attention_split_phase(
             statistics[(slot * M + thread_index) * 2 + 1] = row_sum[thread_index];
           }
         });
+#endif
   }
 }
 
@@ -183,11 +195,13 @@ inline void relative_attention_split_phase(
 // included); INT8 pages with bf16 or INT8 queries, and BF16 pages; _register, INT8 pages with bf16 queries on the
 // register tile (relative_attention_register_loop).
 #define RELATIVE_ATTENTION_SPLITS(Suffix, Window)                                                             \
-  RELATIVE_ATTENTION_SPLIT(relative_attention_q8_split##Suffix, 8, 3, 128, Window, int8_t, false, false)      \
+  SPLASH_MPP_ONLY(                                                                                            \
+      RELATIVE_ATTENTION_SPLIT(relative_attention_q8_split##Suffix, 8, 3, 128, Window, int8_t, false, false)  \
+      RELATIVE_ATTENTION_SPLIT(relative_attention_q8q_split##Suffix, 8, 3, 128, Window, int8_t, true, false)  \
+      RELATIVE_ATTENTION_SPLIT(relative_attention_bf16_split##Suffix, 8, 3, 128, Window, bfloat, false,       \
+                               false))                                                                        \
   RELATIVE_ATTENTION_SPLIT(relative_attention_q8_split_register##Suffix, 8, 3, 128, Window, int8_t, false,    \
-                           true)                                                                              \
-  RELATIVE_ATTENTION_SPLIT(relative_attention_q8q_split##Suffix, 8, 3, 128, Window, int8_t, true, false)      \
-  RELATIVE_ATTENTION_SPLIT(relative_attention_bf16_split##Suffix, 8, 3, 128, Window, bfloat, false, false)
+                           true)
 RELATIVE_ATTENTION_SPLITS(, 0)
 RELATIVE_ATTENTION_SPLITS(_w1023, 1023)
 #undef RELATIVE_ATTENTION_SPLITS
@@ -265,6 +279,60 @@ RELATIVE_ATTENTION_REDUCE(relative_attention_reduce_w1023, 1023)
 #undef RELATIVE_ATTENTION_REDUCE
 #undef RELATIVE_ATTENTION_REDUCE_KERNEL
 
+// The direct tile's store (relative_attention_register_loop's and _page_loop's `store`): the combine of the one
+// split (relative_attention_tile.h's Reduce): each active fused row's weight into previous_scale and its denominator
+// into row_sum, from its statistics and its sink, the split's product rounded before the sink's term is added
+// (contract(off)), as the reduce's loop over splits rounds a row's one product: contracted into one fused
+// multiply-add, the two gave other bits. Then each element's gated output.
+template <uint M, uint QueryHeadsPerKVHead, uint HeadDim, uint QHeads> struct RelativeDirectCombine {
+  constant SplashAttentionParams *params;
+  SplashAttentionRows rows;
+  device const float *sinks;
+  device const bfloat *projection;
+  device bfloat *hidden;
+  threadgroup float *row_max, *row_sum, *previous_scale;
+  ulong offset;
+  uint s, start, active_rows, kv_head, thread_index;
+  template <class Running> void operator()(thread Running &running, bool running_full) const {
+    using Row = RelativeAttentionRow<QHeads, HeadDim>;
+    constexpr uint Width = QHeads * HeadDim;
+    if (thread_index < M && thread_index / QueryHeadsPerKVHead < active_rows) {
+#pragma clang fp contract(off)
+      const float sink = sinks[offset / HeadDim + thread_index];
+      const float maximum = row_max[thread_index];
+      const float row_maximum = max(maximum, sink);
+      const float weight = relative_attention_split_weight(maximum, row_maximum);
+      const float denominator =
+          relative_attention_denominator(weight * row_sum[thread_index], sink, row_maximum);
+      previous_scale[thread_index] = weight;
+      row_sum[thread_index] = denominator;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma unroll
+    for (ushort index = 0; index < running.get_capacity(); ++index) {
+      if (!running_full && !running.is_valid_element(index))
+        continue;
+      const auto coordinates = running.get_multidimensional_index(index);
+      const uint fused_row = uint(coordinates[1]), dimension = uint(coordinates[0]);
+      const uint row = fused_row / QueryHeadsPerKVHead;
+      if (row >= active_rows)
+        continue;
+      const SplashAttentionOutput place = splash_attention_output(*params, s, rows, start + row);
+      if (!place.writes)
+        continue;
+      float numerator = 0.0f;
+      numerator += previous_scale[fused_row] * running[index];
+      const float denominator = row_sum[fused_row];
+      const bfloat value = bfloat(denominator > 0.0f ? numerator / denominator : 0.0f);
+      const uint query_head = kv_head * QueryHeadsPerKVHead + fused_row % QueryHeadsPerKVHead;
+      const float gate =
+          float(projection[place.packed * Row::Stride + Row::GateOffset + query_head * HeadDim + dimension]);
+      hidden[place.output * Width + query_head * HeadDim + dimension] =
+          relative_attention_gated(float(value), gate);
+    }
+  }
+};
+
 // Direct (ops::RelativeAttention::addAttention, a dispatch whose sequences
 // each read their history in one split): a threadgroup of 256 threads per (KV
 // head, tile), each tile Rows rows of one KV head (its GPU family's), a
@@ -300,8 +368,6 @@ inline void relative_attention_direct_phase(
     threadgroup float *previous_scale, threadgroup atomic_uint *rescale, uint3 group, uint thread_index, uint, uint,
     uint s) {
   constexpr uint M = QueryHeadsPerKVHead * Rows, QHeads = KVHeads * QueryHeadsPerKVHead;
-  constexpr uint Width = QHeads * HeadDim;
-  using Row = RelativeAttentionRow<QHeads, HeadDim>;
   const uint kv_head = group.x;
   constant SplashAttentionSequence &sequence = params.sequence[s];
   const SplashAttentionRows rows = splash_attention_rows(layout, params, s);
@@ -318,49 +384,9 @@ inline void relative_attention_direct_phase(
                                        (SPLASH_ATTENTION_TILE_ROWS * QueryHeadsPerKVHead) * HeadDim;
   static_assert(M * HeadDim <= SPLASH_ATTENTION_TILE_ROWS * QueryHeadsPerKVHead * HeadDim * sizeof(float),
                 "a tile's query codes fit a slot of the paged attention's partials");
-  const auto combine = [&](thread auto &running, bool running_full) {
-    // The combine of the one split (relative_attention_tile.h's
-    // Reduce): each active fused row's weight into previous_scale and
-    // its denominator into row_sum, from its statistics and its sink,
-    // the split's product rounded before the sink's term is added
-    // (contract(off)), as the reduce's loop over splits rounds a row's
-    // one product: contracted into one fused multiply-add, the two gave
-    // other bits.
-    if (thread_index < M && thread_index / QueryHeadsPerKVHead < active_rows) {
-#pragma clang fp contract(off)
-      const float sink = sinks[offset / HeadDim + thread_index];
-      const float maximum = row_max[thread_index];
-      const float row_maximum = max(maximum, sink);
-      const float weight = relative_attention_split_weight(maximum, row_maximum);
-      const float denominator =
-          relative_attention_denominator(weight * row_sum[thread_index], sink, row_maximum);
-      previous_scale[thread_index] = weight;
-      row_sum[thread_index] = denominator;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-#pragma unroll
-    for (ushort index = 0; index < running.get_capacity(); ++index) {
-      if (!running_full && !running.is_valid_element(index))
-        continue;
-      const auto coordinates = running.get_multidimensional_index(index);
-      const uint fused_row = uint(coordinates[1]), dimension = uint(coordinates[0]);
-      const uint row = fused_row / QueryHeadsPerKVHead;
-      if (row >= active_rows)
-        continue;
-      const SplashAttentionOutput place = splash_attention_output(params, s, rows, start + row);
-      if (!place.writes)
-        continue;
-      float numerator = 0.0f;
-      numerator += previous_scale[fused_row] * running[index];
-      const float denominator = row_sum[fused_row];
-      const bfloat value = bfloat(denominator > 0.0f ? numerator / denominator : 0.0f);
-      const uint query_head = kv_head * QueryHeadsPerKVHead + fused_row % QueryHeadsPerKVHead;
-      const float gate =
-          float(projection[place.packed * Row::Stride + Row::GateOffset + query_head * HeadDim + dimension]);
-      hidden[place.output * Width + query_head * HeadDim + dimension] =
-          relative_attention_gated(float(value), gate);
-    }
-  };
+  const RelativeDirectCombine<M, QueryHeadsPerKVHead, HeadDim, QHeads> combine{
+      &params, rows, sinks, projection, hidden, row_max, row_sum, previous_scale, offset, s, start, active_rows, kv_head,
+      thread_index};
   if constexpr (RegisterTile) {
     device const bfloat *tile_queries = queries + offset;
     device const float *states = relative_states + offset / HeadDim * SPLASH_RELATIVE_ATTENTION_STATES;
@@ -368,12 +394,15 @@ inline void relative_attention_direct_phase(
     relative_attention_register_loop<KVHeads, QueryHeadsPerKVHead, Rows, HeadDim, Window, CacheElement>(
         tile_queries, states, relative_bias, page_table, params.kv, kv_head, first_position, active_rows, run,
         scores, row_max, row_sum, path, thread_index, combine);
-  } else
+  } else {
+#if SPLASH_MPP
     relative_attention_page_loop<KVHeads, QueryHeadsPerKVHead, Rows, HeadDim, Window, CacheElement, Int8Queries, false>(
         queries + offset, reinterpret_cast<device int8_t *>(codes),
         relative_states + offset / HeadDim * SPLASH_RELATIVE_ATTENTION_STATES, relative_bias, page_table, params.kv,
         kv_head, first_position, active_rows, run, scores, probabilities, row_max, row_sum, previous_scale, rescale,
         splash_attention_tree(params, sequence, rows, tree, first_position), thread_index, combine);
+#endif
+  }
 }
 
 // The split's bindings without its statistics, then the plain reduce's: the
@@ -429,15 +458,40 @@ inline void relative_attention_direct_phase(
   RELATIVE_ATTENTION_DIRECT_KERNEL(relative_attention_q8_direct##Suffix, Rows, Window, int8_t, false, false)         \
   RELATIVE_ATTENTION_DIRECT_KERNEL(relative_attention_q8q_direct##Suffix, Rows, Window, int8_t, true, false)         \
   RELATIVE_ATTENTION_DIRECT_KERNEL(relative_attention_bf16_direct##Suffix, Rows, Window, bfloat, false, false)
+// The matmul2d tiles' (MPP) alone where MPP is: the register tile's below.
+#if SPLASH_MPP
 RELATIVE_ATTENTION_DIRECTS(, SPLASH_RELATIVE_ATTENTION_DIRECT_ROWS, 0)
 RELATIVE_ATTENTION_DIRECTS(_w1023, SPLASH_RELATIVE_ATTENTION_DIRECT_ROWS, 1023)
 RELATIVE_ATTENTION_DIRECTS(_r16, SPLASH_RELATIVE_ATTENTION_DIRECT_ROWS_R16, 0)
 RELATIVE_ATTENTION_DIRECTS(_r16_w1023, SPLASH_RELATIVE_ATTENTION_DIRECT_ROWS_R16, 1023)
+#endif
 
 RELATIVE_ATTENTION_DIRECT_KERNEL(relative_attention_q8_direct_register_r16, SPLASH_RELATIVE_ATTENTION_DIRECT_ROWS_R16, 0, int8_t, false, true)
 RELATIVE_ATTENTION_DIRECT_KERNEL(relative_attention_q8_direct_register_r16_w1023, SPLASH_RELATIVE_ATTENTION_DIRECT_ROWS_R16, 1023, int8_t, false, true)
 #undef RELATIVE_ATTENTION_DIRECTS
 #undef RELATIVE_ATTENTION_DIRECT_KERNEL
+
+// The single pass's store (relative_attention_register_loop's and _page_loop's `store`): the tile's rows' partials
+// [fused row][dimension] and statistics, for the split that arrives last to load (split_store).
+template <uint D> struct RelativeDecodePublish {
+  device SPLASH_COHERENT float *published, *statistics;
+  threadgroup float *row_max, *row_sum;
+  uint fused_rows, thread_index;
+  template <class Running> void operator()(thread Running &running, bool running_full) const {
+#pragma unroll
+    for (ushort index = 0; index < running.get_capacity(); ++index) {
+      if (!running_full && !running.is_valid_element(index))
+        continue;
+      const auto coordinates = running.get_multidimensional_index(index);
+      if (uint(coordinates[1]) < fused_rows)
+        split_store(published + uint(coordinates[1]) * D + uint(coordinates[0]), float(running[index]));
+    }
+    if (thread_index < fused_rows) {
+      split_store(statistics + thread_index * 2, row_max[thread_index]);
+      split_store(statistics + thread_index * 2 + 1, row_sum[thread_index]);
+    }
+  }
+};
 
 // Single pass (ops::RelativeAttention::addDecode): a decode step's prepare,
 // split and reduce in one dispatch, a threadgroup of 256 threads per (KV
@@ -513,32 +567,21 @@ inline void relative_attention_decode_phase(
   threadgroup_barrier(mem_flags::mem_device);
   // Publish the tile's rows' partials and statistics, then arrive.
   const ulong slot = head_slot + split;
-  const auto publish = [&](thread auto &running, bool running_full) {
-    device coherent(device) float *published = partials + slot * M * D;
-#pragma unroll
-    for (ushort index = 0; index < running.get_capacity(); ++index) {
-      if (!running_full && !running.is_valid_element(index))
-        continue;
-      const auto coordinates = running.get_multidimensional_index(index);
-      if (uint(coordinates[1]) < fused_rows)
-        published[uint(coordinates[1]) * D + uint(coordinates[0])] = running[index];
-    }
-    if (thread_index < fused_rows) {
-      device coherent(device) float *row_statistics = statistics + (slot * M + thread_index) * 2;
-      row_statistics[0] = row_max[thread_index];
-      row_statistics[1] = row_sum[thread_index];
-    }
-  };
+  const RelativeDecodePublish<D> publish{partials + slot * M * D, statistics + slot * M * 2, row_max, row_sum,
+                                         fused_rows, thread_index};
   if constexpr (RegisterTile) {
     const SplashAttentionTree path = splash_attention_tree(params, sequence, rows, tree, first);
     relative_attention_register_loop<KVHeads, QueryHeadsPerKVHead, RowsPerTile, D, Window, CacheElement>(
         queries, states, relative_bias, page_table, params.kv, kv_head, first, rows.rows, run, scores, row_max,
         row_sum, path, thread_index, publish);
-  } else
+  } else {
+#if SPLASH_MPP
     relative_attention_page_loop<KVHeads, QueryHeadsPerKVHead, RowsPerTile, D, Window, CacheElement, Int8Queries, BoundedRescale>(
         queries, reinterpret_cast<device int8_t *>(staging), states, relative_bias, page_table, params.kv, kv_head,
         first, rows.rows, run, scores, probabilities, row_max, row_sum, previous_scale, rescale,
         splash_attention_tree(params, sequence, rows, tree, first), thread_index, publish);
+#endif
+  }
   device atomic_uint *counter = counters + (params.first_sequence + s) * KVHeads + kv_head;
   if (!split_arrive_last(counter, run.written, thread_index, arrival))
     return;
@@ -646,11 +689,14 @@ inline void relative_attention_decode_phase(
 #define RELATIVE_ATTENTION_DECODE_VARIANTS(Suffix, RowsPerTile, BoundedRescale)                                \
   RELATIVE_ATTENTION_DECODE_FORMATS(Suffix##_scaled, RowsPerTile, 0, true, BoundedRescale)                     \
   RELATIVE_ATTENTION_DECODE_FORMATS(Suffix##_w1023, RowsPerTile, 1023, false, BoundedRescale)
+// The matmul2d tiles' (MPP) alone where MPP is: the register tile's below.
+#if SPLASH_MPP
 RELATIVE_ATTENTION_DECODE_VARIANTS(_r2, 2, true)
 RELATIVE_ATTENTION_DECODE_VARIANTS(_r5, 5, true)
 RELATIVE_ATTENTION_DECODE_VARIANTS(, 8, true)
 RELATIVE_ATTENTION_DECODE_VARIANTS(_r16, 16, true)
 RELATIVE_ATTENTION_DECODE_VARIANTS(_r16_unbounded, 16, false)
+#endif
 #define RELATIVE_ATTENTION_REGISTER_OUTPUTS(Name, Rows, Window, Scaled) \
   RELATIVE_ATTENTION_DECODE_KERNEL(Name, Rows, Window, Scaled, int8_t, false, void, true, true) \
   RELATIVE_ATTENTION_DECODE_KERNEL(Name##_table16, Rows, Window, Scaled, int8_t, false, gguf_sg::Table16, true, true) \

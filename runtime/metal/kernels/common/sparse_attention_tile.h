@@ -250,6 +250,7 @@ inline void splash_sparse_softmax_lane(
   }
 }
 
+#if SPLASH_MPP
 // One tile over its split's run of its block list (`list`, `count` entries),
 // or with a null list over its history's blocks, writing the split's partials
 // and statistics as the page loop does. The tile's rows are at first_position
@@ -419,3 +420,4 @@ inline void splash_sparse_attention_tile(
     statistics[(slot * M + thread_index) * 2 + 1] = scratch.row_sum[thread_index];
   }
 }
+#endif // SPLASH_MPP

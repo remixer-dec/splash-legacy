@@ -10,6 +10,7 @@
 #include "metal/kernels/common/paged_attention_sgf.h"
 #include "metal/kernels/common/paged_attention_tile.h"
 #include "metal/kernels/common/rms_inverse.h"
+#include "metal/kernels/common/split_reduce.h"
 
 // Relative attention (ops::RelativeAttention, metal/abi/RelativeAttention.h):
 // the paged attention of kernels/common/paged_attention_tile.h, over the same
@@ -280,6 +281,7 @@ inline void relative_attention_prepare_phase(
 // matmul2d takes them.
 constexpr uint relative_attention_matmul_rows(uint fused) { return (fused + 7) / 8 * 8; }
 
+#if SPLASH_MPP
 // A softmax lane's bias: its fused row's relative states, in registers for
 // the tile's whole page loop, the layer's table, and the row's position. Each
 // of the lane's eight keys at a backward distance d below the extent adds the
@@ -744,6 +746,8 @@ inline void relative_attention_page_loop(
   store(running, running_full);
 }
 
+#endif // SPLASH_MPP
+
 // The register tile of the page loop (AttentionCalibration::registerRelative, Apple7/8, whose matmul2d the tensor ops
 // emulate): q8sgf::tile's online softmax (kernels/common/paged_attention_sgf.h) with the bias. A simdgroup owns eight
 // fused rows and runs their scores, softmax and output in registers, with no threadgroup barrier a page; a simdgroup
@@ -759,10 +763,6 @@ inline void relative_attention_page_loop(
 constant constexpr uint kRelativeBiasSpan = 48;
 // The tree keys (a decode step's own rows) whose bias a fused row's table holds before the page loop.
 constant constexpr uint kRelativeTreeKeys = 16;
-// The register loop's page step (relative_attention_register_loop): lean or general.
-template <bool Value> struct RelativeLeanPages {
-  static constant constexpr bool value = Value;
-};
 
 // A simdgroup's output rows of the register tile, as the page loop's cooperative tensor: element i is dimension
 // 8 (i / 2) + fm of fused row sg * 8 + fn + i % 2.
@@ -874,8 +874,11 @@ inline void relative_attention_register_loop(
     // its slot's from the page's last key, the same every page; and the position past which a key is within reach.
     const uint2 lean_index((fn + uint2(0, 1)) * kRelativeBiasSpan + position - low + (N - 1));
     const int2 lean_far = int2(position) - int(Extent);
-    const auto page_step = [&](uint page, auto lean) {
-      constexpr bool Lean = decltype(lean)::value;
+    // A page's step, lean (the pages before lean_end) or general: one loop with a branch a page, as macOS 14's Metal
+    // has no lambda to instantiate for each.
+    const uint lean_end = lean_pages ? run.end : run.begin;
+    for (uint page = run.begin; page < run.end; ++page) {
+      const bool lean = page < lean_end;
       const SplashKvPageTensors<CacheElement> tensors = addressing.page(page_table[page]);
       float key_scale[4] = {1.0f, 1.0f, 1.0f, 1.0f}, value_scale[4] = {1.0f, 1.0f, 1.0f, 1.0f};
       if constexpr (Quantized) {
@@ -902,9 +905,9 @@ inline void relative_attention_register_loop(
       const bool biased = page >= biased_page, masked = !(page >= whole.begin && page < whole.end);
       // The span's first distance: the lowest row's from the page's last key.
       const int first_distance = int(low) - int(token_start + N - 1);
-      if (Lean ? biased : biased && spanned) {
+      if (lean ? biased : biased && spanned) {
         simdgroup_barrier(mem_flags::mem_threadgroup);
-        if constexpr (Lean) {
+        if (lean) {
           // Every table load first, at clamped distances, then the products with each outside distance's term
           // zeroed: a branch a load waited for each in turn.
           float2 operand[kRelativeBiasSpan / 8][2];
@@ -957,7 +960,7 @@ inline void relative_attention_register_loop(
         if constexpr (Quantized)
           score *= key_scale[s];
         score *= splash_attention_scale<D>();
-        if (Lean && biased) {
+        if (lean && biased) {
           // An unseen key's score is replaced below, whatever its index reads.
 #pragma unroll
           for (uint r = 0; r < 2; ++r) {
@@ -1030,12 +1033,7 @@ inline void relative_attention_register_loop(
         q8sgf::mma(output.values[d], values.step(2), weights[2]);
         q8sgf::mma(output.values[d], values.step(3), weights[3]);
       }
-    };
-    const uint lean_end = lean_pages ? run.end : run.begin;
-    for (uint page = run.begin; page < lean_end; ++page)
-      page_step(page, RelativeLeanPages<true>{});
-    for (uint page = lean_end; page < run.end; ++page)
-      page_step(page, RelativeLeanPages<false>{});
+    }
   }
   if (sg < M / 8 && fm == 0) {
     row_max[row] = maximum.x, row_sum[row] = denominator.x;
@@ -1221,25 +1219,25 @@ inline void relative_attention_stage_head(device const bfloat *row, device const
 // layer took 10% longer (8 rows) and 12% (16), a 1-row step's 6% less
 // (20-core M5 Pro).
 template <uint QueryHeadsPerKVHead, uint RowsPerTile, uint HeadDim>
-inline void relative_attention_combine_weights(device coherent(device) const float *statistics, uint written,
+inline void relative_attention_combine_weights(device SPLASH_COHERENT const float *statistics, uint written,
                                                ulong head_slot, uint fused_row, float sink, threadgroup float *weights,
                                                threadgroup float *denominators) {
   constexpr uint M = RowsPerTile * QueryHeadsPerKVHead;
   float maximum = sink;
   for (uint split = 0; split < written; ++split)
-    maximum = max(maximum, statistics[((head_slot + split) * M + fused_row) * 2]);
+    maximum = max(maximum, split_load(statistics + ((head_slot + split) * M + fused_row) * 2));
   float denominator = 0.0f;
   for (uint split = 0; split < written; ++split) {
     const ulong stat = ((head_slot + split) * M + fused_row) * 2;
-    const float weight = relative_attention_split_weight(statistics[stat], maximum);
+    const float weight = relative_attention_split_weight(split_load(statistics + stat), maximum);
     weights[fused_row * written + split] = weight;
-    denominator += weight * statistics[stat + 1];
+    denominator += weight * split_load(statistics + stat + 1);
   }
   denominators[fused_row] = relative_attention_denominator(denominator, sink, maximum);
 }
 
 template <uint QueryHeadsPerKVHead, uint RowsPerTile, uint HeadDim>
-inline float4 relative_attention_combine_row(device coherent(device) const float *partials, uint written,
+inline float4 relative_attention_combine_row(device SPLASH_COHERENT const float *partials, uint written,
                                              ulong head_slot, uint fused_row, uint dimension,
                                              threadgroup const float *weights, float denominator) {
   constexpr uint M = RowsPerTile * QueryHeadsPerKVHead;
@@ -1250,8 +1248,8 @@ inline float4 relative_attention_combine_row(device coherent(device) const float
     float4 partial[CombineSplits];
 #pragma unroll
     for (uint i = 0; i < CombineSplits; ++i)
-      partial[i] = first + i < written ? *reinterpret_cast<device coherent(device) const float4 *>(
-                                             partials + ((head_slot + first + i) * M + fused_row) * D + dimension)
+      partial[i] = first + i < written ? split_load(reinterpret_cast<device SPLASH_COHERENT const float4 *>(
+                                             partials + ((head_slot + first + i) * M + fused_row) * D + dimension))
                                        : float4(0.0f);
 #pragma unroll
     for (uint i = 0; i < CombineSplits && first + i < written; ++i) {

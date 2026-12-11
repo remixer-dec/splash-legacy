@@ -11,6 +11,7 @@
 // tree rows (SplashAttentionParams::trees); a prompt's binds another buffer
 // of the dispatch in their place, of which it reads nothing.
 
+#if SPLASH_MPP
 // Split: KV heads (and each one's tile parts, splash_attention_tile_part)
 // vary first, then the dispatch's tiles, then history splits. A tile's
 // sequence names its page table among the bindings.
@@ -46,6 +47,7 @@ inline void splash_attention_split_phase(
       tile.first_slot + split, scores, probabilities, row_max, row_sum, previous_scale, rescale,
       splash_attention_tree(params, sequence, rows, tree, tile.first_position), thread_index);
 }
+#endif // SPLASH_MPP
 
 // Reduce: a threadgroup of HeadDim threads per fused row of a tile, group.z
 // the dispatch's tile, which writes the row as the out-projection's input
@@ -80,6 +82,7 @@ inline void splash_attention_reduce_phase(
       group.x * QueryHeadsPerKVHead + fused_row % QueryHeadsPerKVHead, thread_index, place.writes, pairs);
 }
 
+#if SPLASH_MPP
 #define PAGED_ATTENTION_SPLIT(Name, Heads, Group, HeadDim, Window, CacheElement, Int8Queries)                   \
   kernel void Name(                                                                                           \
       device bfloat *queries [[buffer(0)]],                                                                   \
@@ -128,6 +131,7 @@ PAGED_ATTENTION_SPLIT(attention_bf16_split_kv2_g16, 2, 16, 256, 0, bfloat, false
 PAGED_ATTENTION_SPLIT(attention_bf16_split_kv4_g8_d128, 4, 8, 128, 0, bfloat, false)
 PAGED_ATTENTION_SPLIT(attention_bf16_split_kv4_g8_d128_w512, 4, 8, 128, 512, bfloat, false)
 #undef PAGED_ATTENTION_SPLIT
+#endif // SPLASH_MPP
 
 // Apple7/8 register tile (paged_attention_sgf.h): the bindings and grid of
 // the split above, one simdgroup per eight fused rows of the tile's part

@@ -475,6 +475,14 @@ inline void draft_attention_split_phase(
 // (g + 1) * DimTiles), each over all M / 8 row tiles; the online softmax
 // between them is the MPP version's. The output is rescaled before each tile's
 // P x V accumulates into it rather than after.
+//
+// Q[row][k] and Q[row][k + 1] as the A operand's pair of this lane, row tile t.
+template <ushort D>
+inline float2 draft_query_pair(device const bfloat *queries, sgmatrix::Lane at, ushort t, ushort k) {
+  device const bfloat *q = queries + uint(t * 8 + at.fm) * D + k + at.fn;
+  return float2(float(q[0]), float(q[1]));
+}
+
 template <bool Causal, ushort N>
 inline void draft_attention_split_phase(
     device bfloat *queries, device bfloat *keys, device bfloat *values,
@@ -507,11 +515,6 @@ inline void draft_attention_split_phase(
       partial[M * D + thread_index] = -INFINITY;
     return;
   }
-  // Q[row][k] and Q[row][k + 1] as the A operand's pair of this lane.
-  const auto query_pair = [&](ushort t, ushort k) {
-    device const bfloat *q = queries + uint(t * 8 + at.fm) * D + k + at.fn;
-    return float2(float(q[0]), float(q[1]));
-  };
   // The output: rows t * 8 + at.fm, dimensions (simd_group * DimTiles + d) * 8
   // + at.fn and the one after.
   float2 running[RowTiles][DimTiles];
@@ -537,7 +540,7 @@ inline void draft_attention_split_phase(
       for (ushort k = 0; k < D; k += 8) {
         const float2 b = float2(float(k0[k]), float(k1[k]));
         for (ushort t = 0; t < RowTiles; ++t)
-          sgmatrix::mma_acc<float>(scores[t], query_pair(t, k), b);
+          sgmatrix::mma_acc<float>(scores[t], draft_query_pair<D>(queries, at, t, k), b);
       }
       for (ushort t = 0; t < RowTiles; ++t) {
         threadgroup float *row = score_storage + uint(t * 8 + at.fm) * N + key;
@@ -624,7 +627,8 @@ inline void draft_attention_split_phase(
       device const bfloat *k1 = k0 + D;
       float2 scores = float2(0.0f);
       for (ushort k = 0; k < D; k += 8)
-        sgmatrix::mma_acc<float>(scores, query_pair(t, k), float2(float(k0[k]), float(k1[k])));
+        sgmatrix::mma_acc<float>(scores, draft_query_pair<D>(queries, at, t, k),
+                                 float2(float(k0[k]), float(k1[k])));
       threadgroup float *row = current_raw_scores + uint(t * 8 + at.fm) * CurrentN + at.fn;
       row[0] = scores.x;
       row[1] = scores.y;

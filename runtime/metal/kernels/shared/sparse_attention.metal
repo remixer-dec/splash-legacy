@@ -137,6 +137,7 @@ inline SplashSparseList splash_sparse_list(device const uint *lists, device cons
 // a tree's rows that attend through them (ops::AttentionBlocks::rowMasks, a
 // word per row of the command at the tree rows' places); the reduce binds the
 // layout after its output.
+#if SPLASH_MPP
 #define SPARSE_SPLIT_BODY(Heads, Group, HeadDim, CacheElement, Located,       \
                           Locations, LocationPages, Places)                    \
     constexpr uint Rows = SPLASH_ATTENTION_TILE_ROWS;                          \
@@ -234,6 +235,7 @@ SPARSE_LOCATED_SPLIT(attention_nvfp4_sparse_located_kv2_g8_vt, 2, 8, 256, Splash
 #undef SPARSE_LOCATED_SPLIT
 #undef SPARSE_SPLIT
 #undef SPARSE_SPLIT_BODY
+#endif // SPLASH_MPP
 
 // Apple7/8 register tile (sparse_attention_sgf.h): the bindings and grid of
 // the splits above with 32 x G threads, one simdgroup per eight fused rows.

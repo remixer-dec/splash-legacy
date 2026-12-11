@@ -421,6 +421,7 @@ inline void indexer_tile_products_sgf(threadgroup IndexerScoreTile &tile, uint s
   threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 
+#if SPLASH_MPP
 // Every head's dot product of the tile's rows and keys, once both are loaded:
 // products[(row * kHeads + head) * kScoreBlocks + key]. Register: the
 // Apple7/8 product (indexer_tile_products_sgf).
@@ -441,6 +442,7 @@ inline void indexer_tile_products(threadgroup IndexerScoreTile &tile) {
   dots.store(pt.template slice<N, M>(0, 0));
   threadgroup_barrier(mem_flags::mem_threadgroup);
 }
+#endif // SPLASH_MPP
 
 // The tile's row `row`'s score of its key `key`.
 inline float indexer_tile_score(threadgroup const IndexerScoreTile &tile, uint row, uint key) {
@@ -480,8 +482,10 @@ inline void indexer_score(device const bfloat *queries, device const SplashKvPag
   indexer_load_index(tile, index_table, p.index_offset, block0, complete, tid);
   if constexpr (Register)
     indexer_tile_products_sgf(tile, sg, lane);
+#if SPLASH_MPP
   else
     indexer_tile_products(tile);
+#endif
   for (uint index = tid; index < kScoreRows * kScoreBlocks; index += kScoreThreads) {
     const uint r = index / kScoreBlocks, b = index % kScoreBlocks;
     if (row0 + r >= p.rows || block0 + b >= complete) continue;
@@ -489,6 +493,7 @@ inline void indexer_score(device const bfloat *queries, device const SplashKvPag
   }
 }
 
+#if SPLASH_MPP
 kernel void block_indexer_score(device const bfloat *queries [[buffer(0)]],
                                 device const SplashKvPage *index_table [[buffer(1)]],
                                 device float *scores [[buffer(2)]],
@@ -499,6 +504,7 @@ kernel void block_indexer_score(device const bfloat *queries [[buffer(0)]],
   // Keep the score traversal in the MPP entry point as in the original pipeline.
   [[clang::always_inline]] indexer_score<false>(queries, index_table, scores, p, group, tid, 0, 0, tile);
 }
+#endif // SPLASH_MPP
 
 kernel void block_indexer_score_sgf(device const bfloat *queries [[buffer(0)]],
                                     device const SplashKvPage *index_table [[buffer(1)]],
@@ -556,8 +562,10 @@ inline void indexer_score_tree(
   }
   if constexpr (Register)
     indexer_tile_products_sgf(tile, sg, lane_index);
+#if SPLASH_MPP
   else
     indexer_tile_products(tile);
+#endif
   if (own) {
     // A row's path, its rows by depth from the anchor's.
     if (tid < rows) {
@@ -576,6 +584,7 @@ inline void indexer_score_tree(
   }
 }
 
+#if SPLASH_MPP
 kernel void block_indexer_score_tree(device const bfloat *queries [[buffer(0)]],
                                      device const bfloat *block_keys [[buffer(1)]],
                                      device const SplashTreeRow *tree [[buffer(2)]],
@@ -600,6 +609,7 @@ kernel void block_indexer_score_tree(device const bfloat *queries [[buffer(0)]],
                                                    index_table5, index_table6, index_table7, scores, p, group,
                                                    groups, tid, 0, 0, tile);
 }
+#endif // SPLASH_MPP
 
 kernel void block_indexer_score_tree_sgf(device const bfloat *queries [[buffer(0)]],
                                          device const bfloat *block_keys [[buffer(1)]],

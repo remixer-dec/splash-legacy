@@ -712,7 +712,7 @@ struct DrawChildren {
 // end, the sentinel of a row with no selectable logit.
 inline bool vocabulary_draw(
     TargetRow row, OrderBoundary end, float uniform, DrawChildren children,
-    device coherent(device) TargetVocabularyRange *ranges,
+    device SPLASH_COHERENT TargetVocabularyRange *ranges,
     device atomic_uint *arrivals, uint slice, threadgroup DrawScratch &scratch,
     uint thread_index, uint lane, uint simd_group, thread uint &drawn) {
   const uint range_tokens = (row.vocabulary + kVocabularyRanges * 32 - 1) /
@@ -730,15 +730,20 @@ inline bool vocabulary_draw(
   }
   kept = simd_sum(kept);
   after = simd_max(after);
-  if (lane == 0)
-    ranges[own] = {kept, after};
+  // A range's weight and last token, as two words (split_store).
+  device SPLASH_COHERENT float *range = reinterpret_cast<device SPLASH_COHERENT float *>(ranges + own);
+  if (lane == 0) {
+    split_store(range, kept);
+    split_store(range + 1, as_type<float>(after));
+  }
   if (!split_arrive_last(arrivals, kVocabularyGroups, thread_index,
                          &scratch.arrival))
     return false;
   if (thread_index < kVocabularyRanges) {
-    const TargetVocabularyRange measured = ranges[thread_index];
-    scratch.range_weights[thread_index] = measured.weight;
-    scratch.range_last[thread_index] = measured.after;
+    device SPLASH_COHERENT const float *measured =
+        reinterpret_cast<device SPLASH_COHERENT const float *>(ranges + thread_index);
+    scratch.range_weights[thread_index] = split_load(measured);
+    scratch.range_last[thread_index] = as_type<uint>(split_load(measured + 1));
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (thread_index == 0) {
@@ -940,7 +945,7 @@ kernel void decode_sample_vocabulary_draw(
     device const TargetVocabularyRow *vocabulary_rows [[buffer(2)]],
     device const float *uniforms [[buffer(3)]],
     device uint *tokens [[buffer(4)]],
-    device coherent(device) TargetVocabularyRange *ranges [[buffer(5)]],
+    device SPLASH_COHERENT TargetVocabularyRange *ranges [[buffer(5)]],
     device atomic_uint *arrivals [[buffer(6)]],
     device const SplashLaneRows *lane_rows [[buffer(7)]],
     device const SplashTreeRow *tree [[buffer(8)]],

@@ -355,6 +355,7 @@ inline float splash_attention_query_codes(device const bfloat *queries, device i
   return as_type<float>(int8_activation_bits(block.scale, finite != 0));
 }
 
+#if SPLASH_MPP
 // One tile over its split's pages, whose K/V (INT8 with their scales, or
 // BF16) it consumes in place as device tensor operands: a tile (or a part of
 // one) of RowsPerTile rows. Queries are KV-head-major
@@ -513,6 +514,7 @@ inline void splash_paged_attention_tile(
     statistics[(slot * M + thread_index) * 2 + 1] = row_sum[thread_index];
   }
 }
+#endif // SPLASH_MPP
 
 // The sink of a fused row's query head among its group's, or with none a
 // logit below every score.

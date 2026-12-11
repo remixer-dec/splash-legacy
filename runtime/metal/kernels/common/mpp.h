@@ -10,3 +10,10 @@
 #else
 #define SPLASH_MPP 0
 #endif
+
+// Its arguments where SPLASH_MPP is 1, else nothing: the instances of an MPP tile's kernels.
+#if SPLASH_MPP
+#define SPLASH_MPP_ONLY(...) __VA_ARGS__
+#else
+#define SPLASH_MPP_ONLY(...)
+#endif

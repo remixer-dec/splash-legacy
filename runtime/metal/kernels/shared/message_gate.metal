@@ -146,8 +146,8 @@ template <uint Rows> struct MessageGateApplyShared {
 template <typename Weight, uint Rows>
 __attribute__((noinline)) void message_gate_apply_values(device const float *x, device const float *message,
                                                          device const Weight *forget, device const Weight *gain,
-                                                         device coherent(device) float *values,
-                                                         device coherent(device) float *partials,
+                                                         device SPLASH_COHERENT float *values,
+                                                         device SPLASH_COHERENT float *partials,
                                                          constant MessageGateFusedParams &p, uint g, uint first,
                                                          uint count, uint slice, uint tid, uint lane, uint sg,
                                                          threadgroup MessageGateApplyShared<Rows> &shared) {
@@ -172,7 +172,7 @@ __attribute__((noinline)) void message_gate_apply_values(device const float *x, 
       const float xv = x[ulong(first + r) * p.x_stride + p.x_columns[g] + d];
       const float mv = message[ulong(first + r) * p.message_stride + p.message_columns[g] + d];
       const float v = (1.0f - precise::tanh(f[r])) * xv + precise::tanh(e[r]) * mv;
-      values[ulong(first + r) * p.hidden + d] = v;
+      split_store(values + ulong(first + r) * p.hidden + d, v);
       squares = v * v;
     }
     squares = simd_sum(squares);
@@ -183,7 +183,7 @@ __attribute__((noinline)) void message_gate_apply_values(device const float *x, 
     for (uint r = 0; r < count; ++r) {
       float total = 0.0f;
       for (uint s = 0; s < kGateSimdgroups; ++s) total += shared.partials[r * kGateSimdgroups + s];
-      partials[slice * Rows + r] = total;
+      split_store(partials + slice * Rows + r, total);
     }
 }
 
@@ -192,26 +192,26 @@ __attribute__((noinline)) void message_gate_apply_values(device const float *x, 
 // weighted RMS norm into bf16, as message_gate_test_norm writes each value, the
 // threadgroup's threads striding the rows' quads.
 template <uint Rows>
-__attribute__((noinline)) void message_gate_apply_norm(device coherent(device) float *values,
-                                                       device coherent(device) float *partials,
+__attribute__((noinline)) void message_gate_apply_norm(device SPLASH_COHERENT float *values,
+                                                       device SPLASH_COHERENT float *partials,
                                                        device const float *norm, device bfloat *output,
                                                        constant MessageGateFusedParams &p, uint first, uint count,
                                                        uint slices, uint tid,
                                                        threadgroup MessageGateApplyShared<Rows> &shared) {
   if (tid < count) {
     float total = 0.0f;
-    for (uint s = 0; s < slices; ++s) total += partials[s * Rows + tid];
+    for (uint s = 0; s < slices; ++s) total += split_load(partials + s * Rows + tid);
     shared.inverses[tid] = rsqrt(total / p.hidden + kRmsEpsilon);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   const uint quads = p.hidden / 4;
-  device coherent(device) float4 *rows =
-      reinterpret_cast<device coherent(device) float4 *>(values + ulong(first) * p.hidden);
+  device SPLASH_COHERENT float4 *rows =
+      reinterpret_cast<device SPLASH_COHERENT float4 *>(values + ulong(first) * p.hidden);
   device bfloat4 *out = reinterpret_cast<device bfloat4 *>(output + ulong(first) * p.hidden);
   for (uint q = tid; q < count * quads; q += kGateThreads) {
     const uint r = q / quads, e = 4 * (q % quads);
     const float4 weights = float4(norm[e], norm[e + 1], norm[e + 2], norm[e + 3]);
-    out[q] = bfloat4((rows[q] * shared.inverses[r]) * weights);
+    out[q] = bfloat4((split_load(rows + q) * shared.inverses[r]) * weights);
   }
 }
 
@@ -227,8 +227,8 @@ kernel void message_gate_apply(device const float *x [[buffer(0)]], device const
                                device const Weight *gain1 [[buffer(6)]], device const Weight *gain2 [[buffer(7)]],
                                device const bfloat *low [[buffer(8)]], device const float *norm0 [[buffer(9)]],
                                device const float *norm1 [[buffer(10)]], device const float *norm2 [[buffer(11)]],
-                               device coherent(device) float *values [[buffer(12)]],
-                               device coherent(device) float *partials [[buffer(13)]],
+                               device SPLASH_COHERENT float *values [[buffer(12)]],
+                               device SPLASH_COHERENT float *partials [[buffer(13)]],
                                device atomic_uint *counters [[buffer(14)]], device bfloat *output0 [[buffer(15)]],
                                device bfloat *output1 [[buffer(16)]], device bfloat *output2 [[buffer(17)]],
                                constant MessageGateFusedParams &p [[buffer(18)]],
@@ -244,8 +244,8 @@ kernel void message_gate_apply(device const float *x [[buffer(0)]], device const
   for (uint i = tid; i < Rows * p.rank; i += kGateThreads)
     lows[i] = i < count * p.rank ? float(gateLow[ulong(first) * p.rank + i]) : 0.0f;
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  device coherent(device) float *gateValues = values + ulong(g) * p.rows * p.hidden;
-  device coherent(device) float *groupPartials = partials + (ulong(g) * groups + group.y) * slices * Rows;
+  device SPLASH_COHERENT float *gateValues = values + ulong(g) * p.rows * p.hidden;
+  device SPLASH_COHERENT float *groupPartials = partials + (ulong(g) * groups + group.y) * slices * Rows;
   device atomic_uint *counter = counters + g * groups + group.y;
   message_gate_apply_values<Weight, Rows>(x, message, message_gate_pick(g, forget0, forget1, forget2),
                                           message_gate_pick(g, gain0, gain1, gain2), gateValues, groupPartials, p, g,
@@ -602,6 +602,41 @@ inline void message_gate_rows_mma(threadgroup const bfloat *row, MessageGateEigh
   }
 }
 
+// Phase two's steps: step `step` into its half's chains, the four fragments' in order; the next step's inputs staged
+// and its weights loaded into next0 and next1.
+template <typename Weight> struct MessageGateRowsSteps {
+  device const float *x, *message;
+  constant MessageGateFusedParams *p;
+  uint g, first, count, steps, tid, column;
+  sgmatrix::Lane l;
+  device const Weight *w0, *w1;
+  threadgroup MessageGateRowsShared *shared;
+  MessageGateEight next0, next1;
+  __attribute__((always_inline)) void run(uint step, thread MessageGateRowsChains &chains) {
+    const bool next = step + 1 < 2 * steps;
+    const MessageGateRun ahead =
+        next ? message_gate_rows_load(x, message, *p, g, first, count, step + 1, steps, tid) : MessageGateRun{};
+    const MessageGateEight b0 = next0, b1 = next1;
+    if (next) {
+      next0 = message_gate_eight(w0, (step + 1) * kTileStep + 8 * l.fm, column < p->rank);
+      next1 = message_gate_eight(w1, (step + 1) * kTileStep + 8 * l.fm, column + 1 < p->rank);
+    }
+    threadgroup const bfloat *row = shared->stages[step % 2] + l.fm * kTileStride + 8 * l.fn;
+    message_gate_rows_mma(row, b0, b1, chains.even0, chains.odd0);
+    message_gate_rows_mma(row + 8 * kTileStride, b0, b1, chains.even1, chains.odd1);
+    message_gate_rows_mma(row + 16 * kTileStride, b0, b1, chains.even2, chains.odd2);
+    message_gate_rows_mma(row + 24 * kTileStride, b0, b1, chains.even3, chains.odd3);
+    if (next) message_gate_rows_stage(ahead, step + 1 < steps, tid, shared->stages[(step + 1) % 2], shared->scales);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+};
+// Fragment f's rank values `sum` into the staged rank values.
+inline void message_gate_rows_low(threadgroup bfloat *lows, sgmatrix::Lane l, uint column, uint f, float2 sum) {
+  const uint r = 8 * f + l.fm;
+  lows[r * kTileStride + column] = bfloat(sum.x);
+  lows[r * kTileStride + column + 1] = bfloat(sum.y);
+}
+
 // Phase two: the tile's rank values, the down weights' rows ([rank][2
 // hidden]) against the normalized concatenation, x's half and then the
 // message's, a step of 64 inputs at a time, simdgroup s rank values
@@ -627,41 +662,28 @@ __attribute__((noinline)) void message_gate_rows_down(device const float *x, dev
   message_gate_rows_stage(message_gate_rows_load(x, message, p, g, first, count, 0, steps, tid), true, tid,
                           shared.stages[0], shared.scales);
   // The weights load a step ahead.
-  MessageGateEight next0 = message_gate_eight(w0, 8 * l.fm, column < p.rank),
-                   next1 = message_gate_eight(w1, 8 * l.fm, column + 1 < p.rank);
+  MessageGateRowsSteps<Weight> steps_of{x, message, &p, g, first, count, steps, tid, column, l, w0, w1, &shared,
+                                        message_gate_eight(w0, 8 * l.fm, column < p.rank),
+                                        message_gate_eight(w1, 8 * l.fm, column + 1 < p.rank)};
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  // Step `step` into its half's chains, the four fragments' in order; the next
-  // step's inputs staged and its weights loaded.
-  const auto run = [&](uint step, thread MessageGateRowsChains &chains) __attribute__((always_inline)) {
-    const bool next = step + 1 < 2 * steps;
-    const MessageGateRun ahead =
-        next ? message_gate_rows_load(x, message, p, g, first, count, step + 1, steps, tid) : MessageGateRun{};
-    const MessageGateEight b0 = next0, b1 = next1;
-    if (next) {
-      next0 = message_gate_eight(w0, (step + 1) * kTileStep + 8 * l.fm, column < p.rank);
-      next1 = message_gate_eight(w1, (step + 1) * kTileStep + 8 * l.fm, column + 1 < p.rank);
-    }
-    threadgroup const bfloat *row = shared.stages[step % 2] + l.fm * kTileStride + 8 * l.fn;
-    message_gate_rows_mma(row, b0, b1, chains.even0, chains.odd0);
-    message_gate_rows_mma(row + 8 * kTileStride, b0, b1, chains.even1, chains.odd1);
-    message_gate_rows_mma(row + 16 * kTileStride, b0, b1, chains.even2, chains.odd2);
-    message_gate_rows_mma(row + 24 * kTileStride, b0, b1, chains.even3, chains.odd3);
-    if (next) message_gate_rows_stage(ahead, step + 1 < steps, tid, shared.stages[(step + 1) % 2], shared.scales);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-  };
-  for (uint step = 0; step < steps; ++step) run(step, own);
-  for (uint step = steps; step < 2 * steps; ++step) run(step, other);
+  for (uint step = 0; step < steps; ++step) steps_of.run(step, own);
+  for (uint step = steps; step < 2 * steps; ++step) steps_of.run(step, other);
   // Fragment f's rank values: (x's even + odd) + (the message's even + odd).
-  const auto store = [&](uint f, float2 sum) {
-    const uint r = 8 * f + l.fm;
-    shared.gated.lows[r * kTileStride + column] = bfloat(sum.x);
-    shared.gated.lows[r * kTileStride + column + 1] = bfloat(sum.y);
-  };
-  store(0, (own.even0 + own.odd0) + (other.even0 + other.odd0));
-  store(1, (own.even1 + own.odd1) + (other.even1 + other.odd1));
-  store(2, (own.even2 + own.odd2) + (other.even2 + other.odd2));
-  store(3, (own.even3 + own.odd3) + (other.even3 + other.odd3));
+  message_gate_rows_low(shared.gated.lows, l, column, 0, (own.even0 + own.odd0) + (other.even0 + other.odd0));
+  message_gate_rows_low(shared.gated.lows, l, column, 1, (own.even1 + own.odd1) + (other.even1 + other.odd1));
+  message_gate_rows_low(shared.gated.lows, l, column, 2, (own.even2 + own.odd2) + (other.even2 + other.odd2));
+  message_gate_rows_low(shared.gated.lows, l, column, 3, (own.even3 + own.odd3) + (other.even3 + other.odd3));
   threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+// Forget's and gain's weights of columns `column` and `column + 1` from k, into w.
+template <typename Weight>
+inline void message_gate_gated_weights(device const Weight *forget, device const Weight *gain, uint rank, uint column,
+                                       uint k, bool inside, thread MessageGateEight *w) {
+  w[0] = message_gate_eight(forget + ulong(column) * rank, k, inside);
+  w[1] = message_gate_eight(forget + ulong(column + 1) * rank, k, inside);
+  w[2] = message_gate_eight(gain + ulong(column) * rank, k, inside);
+  w[3] = message_gate_eight(gain + ulong(column + 1) * rank, k, inside);
 }
 
 // Phase three: forget and gain of a block of 64 values of the tile's rows
@@ -682,19 +704,13 @@ __attribute__((noinline)) void message_gate_rows_gated(device const float *x, de
   float squares[kTileFragments];
   for (uint f = 0; f < kTileFragments; ++f) squares[f] = 0.0f;
   // The weights load a block ahead.
-  const auto load = [&](uint block, thread MessageGateEight(&w)[4]) {
-    const uint column = block * kTileStep + 8 * sg + l.fn;
-    w[0] = message_gate_eight(forget + ulong(column) * p.rank, k, inside);
-    w[1] = message_gate_eight(forget + ulong(column + 1) * p.rank, k, inside);
-    w[2] = message_gate_eight(gain + ulong(column) * p.rank, k, inside);
-    w[3] = message_gate_eight(gain + ulong(column + 1) * p.rank, k, inside);
-  };
   MessageGateEight next[4];
-  load(0, next);
+  message_gate_gated_weights(forget, gain, p.rank, 8 * sg + l.fn, k, inside, next);
   for (uint block = 0; block < blocks; ++block) {
     const uint column = block * kTileStep + 8 * sg + l.fn;
     const MessageGateEight f0 = next[0], f1 = next[1], e0 = next[2], e1 = next[3];
-    if (block + 1 < blocks) load(block + 1, next);
+    if (block + 1 < blocks)
+      message_gate_gated_weights(forget, gain, p.rank, (block + 1) * kTileStep + 8 * sg + l.fn, k, inside, next);
     // The block's x and message values of the lane's rows, read before the
     // products (a row past the chunk's reads its last).
     float2 xs[kTileFragments], ms[kTileFragments];
@@ -800,7 +816,7 @@ kernel void message_gate_rows(device const float *x [[buffer(0)]], device const 
       device const float *, device const float *, device const Weight *, device const Weight *,                   \
       device const Weight *, device const Weight *, device const Weight *, device const Weight *,                 \
       device const bfloat *, device const float *, device const float *, device const float *,                    \
-      device coherent(device) float *, device coherent(device) float *, device atomic_uint *, device bfloat *,    \
+      device SPLASH_COHERENT float *, device SPLASH_COHERENT float *, device atomic_uint *, device bfloat *,    \
       device bfloat *, device bfloat *, constant MessageGateFusedParams &, uint3, uint, uint, uint);
 #define MESSAGE_GATE_INSTANCES(Weight, suffix)                                                                    \
   MESSAGE_GATE_GROUP_INSTANCES(Weight, suffix, 1)                                                                 \

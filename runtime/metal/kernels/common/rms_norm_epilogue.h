@@ -20,10 +20,10 @@
 //    value times it and the norm's weight, rounded to bf16 as
 //    Normalization::addRms writes them, and returns the counter to zero.
 // The producer stores its rows and the partials through device
-// coherent(device) pointers, which the last tile reads. A tile of which one
+// SPLASH_COHERENT pointers (split_store), which the last tile reads (split_load). A tile of which one
 // simdgroup alone stores and arrives runs rms_norm_epilogue_finish_simdgroup.
 struct RmsNormEpilogue {
-  device coherent(device) float *partials;
+  device SPLASH_COHERENT float *partials;
   device atomic_uint *counter;
   // The norm's weights, F32 or bf16 (RmsNormEpilogueParams::weights_f32).
   device const uchar *weights;
@@ -33,7 +33,7 @@ struct RmsNormEpilogue {
 // Tile `tile`'s sum of squares of its columns of row `row`.
 inline void rms_norm_epilogue_partial(RmsNormEpilogue e, constant RmsNormEpilogueParams &p, uint tile, uint row,
                                       float squares) {
-  e.partials[ulong(tile) * p.rows + row] = squares;
+  split_store(e.partials + ulong(tile) * p.rows + row, squares);
 }
 
 // The last tile's part, by `Threads` threads (`stride` values from one of
@@ -41,13 +41,13 @@ inline void rms_norm_epilogue_partial(RmsNormEpilogue e, constant RmsNormEpilogu
 // `inverses` (RMS_NORM_EPILOGUE_MAXIMUM_ROWS floats), then the rows.
 template <uint Threads>
 inline void rms_norm_epilogue_rows(RmsNormEpilogue e, constant RmsNormEpilogueParams &p,
-                                   device coherent(device) const bfloat *values, uint stride, uint tid, uint lane,
+                                   device SPLASH_COHERENT const bfloat *values, uint stride, uint tid, uint lane,
                                    uint sg, threadgroup float *inverses) {
 #pragma clang fp reassociate(off)
   constexpr uint kSimdgroups = Threads / 32;
   for (uint row = sg; row < p.rows; row += kSimdgroups) {
     float sum = 0.0f;
-    for (uint tile = lane; tile < p.tiles; tile += 32) sum += e.partials[ulong(tile) * p.rows + row];
+    for (uint tile = lane; tile < p.tiles; tile += 32) sum += split_load(e.partials + ulong(tile) * p.rows + row);
     sum = simd_sum(sum);
     if (lane == 0) inverses[row] = rsqrt(sum / p.width + kRmsEpsilon);
   }
@@ -58,7 +58,7 @@ inline void rms_norm_epilogue_rows(RmsNormEpilogue e, constant RmsNormEpiloguePa
   const uint quads = p.width / 4;
   for (uint i = tid; i < p.rows * quads; i += Threads) {
     const uint row = i / quads, quad = i % quads;
-    const float4 x = float4(*(device coherent(device) const bfloat4 *)(values + ulong(row) * stride + 4 * quad));
+    const float4 x = float4(split_load((device SPLASH_COHERENT const bfloat4 *)(values + ulong(row) * stride + 4 * quad)));
     const float4 w = p.weights_f32 ? float4(((device const packed_float4 *)e.weights)[quad])
                                    : float4(((device const bfloat4 *)e.weights)[quad]);
     *(device bfloat4 *)(e.output + ulong(row) * p.width + 4 * quad) = bfloat4((x * inverses[row]) * w);
@@ -68,7 +68,7 @@ inline void rms_norm_epilogue_rows(RmsNormEpilogue e, constant RmsNormEpiloguePa
 // Step 2 by a tile's every thread (`Threads`, whole simdgroups).
 template <uint Threads>
 inline void rms_norm_epilogue_finish(RmsNormEpilogue e, constant RmsNormEpilogueParams &p,
-                                     device coherent(device) const bfloat *values, uint stride, uint tid, uint lane,
+                                     device SPLASH_COHERENT const bfloat *values, uint stride, uint tid, uint lane,
                                      uint sg, threadgroup uint *arrival, threadgroup float *inverses) {
   if (!split_arrive_last(e.counter, p.tiles, tid, arrival)) return;
   rms_norm_epilogue_rows<Threads>(e, p, values, stride, tid, lane, sg, inverses);
@@ -78,7 +78,7 @@ inline void rms_norm_epilogue_finish(RmsNormEpilogue e, constant RmsNormEpilogue
 // Step 2 by the one simdgroup of a tile that stores and arrives, the others
 // having returned (split_arrive_last_simdgroup).
 inline void rms_norm_epilogue_finish_simdgroup(RmsNormEpilogue e, constant RmsNormEpilogueParams &p,
-                                               device coherent(device) const bfloat *values, uint stride, uint lane,
+                                               device SPLASH_COHERENT const bfloat *values, uint stride, uint lane,
                                                threadgroup float *inverses) {
   if (!split_arrive_last_simdgroup(e.counter, p.tiles, lane)) return;
   rms_norm_epilogue_rows<32>(e, p, values, stride, lane, lane, 0, inverses);

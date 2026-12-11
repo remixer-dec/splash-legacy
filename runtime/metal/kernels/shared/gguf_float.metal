@@ -121,6 +121,13 @@ template <typename F> struct Eight<Native<F>> {
 // weights load a step ahead. Even and odd MMAs accumulate apart, which halves each chain of fp32 sums at no cost in
 // time: at the router's K = 2048 the mean error stays 5.5e-9 of sum |x w| (7.4e-9 with one chain per part). Rows of
 // K (a multiple of 8) start 16-byte aligned in page-aligned buffers.
+// A step's weights of a lane, run `run` of columns w0 and w1, into b.
+template <typename W>
+inline void load_step(device const uchar *w0, device const uchar *w1, uint run, uint runs, thread Eight<W> *b) {
+  b[0] = Eight<W>::load(w0, run * 8, run < runs);
+  b[1] = Eight<W>::load(w1, run * 8, run < runs);
+}
+
 template <typename W, typename T>
 inline void project(device const bfloat *input, FloatProjection<T> projection, constant GgufFloatParams &p, uint y,
                     uint sg, uint lane, threadgroup float2 *parts) {
@@ -130,19 +137,14 @@ inline void project(device const bfloat *input, FloatProjection<T> projection, c
   const uint steps = (K + kStep - 1) / kStep, first = sg * steps / kSplits, last = (sg + 1) * steps / kSplits;
   device const uchar *w0 = float_row<W>(projection.weights, column, K),
                      *w1 = float_row<W>(projection.weights, column + 1, K);
-  const auto load = [&](uint step, thread Eight<W> (&b)[2]) {
-    const uint run = step * 8 + l.fm;
-    b[0] = Eight<W>::load(w0, run * 8, run < runs);
-    b[1] = Eight<W>::load(w1, run * 8, run < runs);
-  };
   float2 acc[kFragments][2];
 #pragma unroll
   for (uint f = 0; f < kFragments; ++f) acc[f][0] = acc[f][1] = float2(0);
   Eight<W> next[2];
-  load(first, next);
+  load_step(w0, w1, first * 8 + l.fm, runs, next);
   for (uint step = first; step < last; ++step) {
     const auto b0 = next[0].values(), b1 = next[1].values();
-    if (step + 1 < last) load(step + 1, next);
+    if (step + 1 < last) load_step(w0, w1, (step + 1) * 8 + l.fm, runs, next);
     const uint run = step * 8 + l.fn;
     // Fragments past the live rows are skipped with continue, not ended with break: after a break the later fragments'
     // MMAs sit under a loop exit the compiler cannot prove uniform (live is the same across the threadgroup, which it
@@ -198,6 +200,7 @@ GGUF_QUANTIZED_EMBEDDING_FORMATS(GGUF_FLOAT_NATIVE)
 #undef GGUF_FLOAT_NATIVE
 #undef GGUF_FLOAT_KERNEL
 
+#if SPLASH_MPP
 // The same projections on the neural accelerator (ops::FloatTile::NeuralAccelerator), whose matmul takes bf16 operands:
 // each F32 weight is split into three bf16 parts, its leading 8 significant bits, the next 8 and the last 8, so
 // hi + mid + lo == w exactly (fp32 has 24) and each part's product with a bf16 activation is exact in fp32; a BF16
@@ -342,3 +345,4 @@ GGUF_FLOAT_NA_KERNEL(gguf_float_na_bf16_f32, bfloat, float)
 GGUF_QUANTIZED_EMBEDDING_FORMATS(GGUF_FLOAT_NA_NATIVE)
 #undef GGUF_FLOAT_NA_NATIVE
 #undef GGUF_FLOAT_NA_KERNEL
+#endif // SPLASH_MPP
