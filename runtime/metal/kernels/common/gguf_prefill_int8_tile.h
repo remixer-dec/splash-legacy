@@ -6,9 +6,12 @@
 #include "metal/abi/Gguf.h"
 #include "metal/kernels/common/gguf_tile.h"
 
-#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#include "metal/kernels/common/mpp.h"
 #include <metal_stdlib>
 using namespace metal;
+
+// An MPP tile; without MPP it is left out (mpp.h).
+#if SPLASH_MPP
 
 // What a tile reads and writes: K inputs a row, `rows` rows of codes from the codes' start (the scales' row stride
 // storage_rows), destination rows of out_stride columns from out_offset on, and planes of plane_input_size inputs a
@@ -221,3 +224,4 @@ inline void prefill_int8_tile(device const char *codes, device const float2 *sca
       output[o] = gguf_epilogue<Ep>(cf[i][e] * scale, aux, o);
     }
 }
+#endif // SPLASH_MPP

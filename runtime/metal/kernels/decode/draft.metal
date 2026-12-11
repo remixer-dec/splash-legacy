@@ -3,6 +3,7 @@
 #include "metal/kernels/common/draft_context_window.h"
 #include "metal/kernels/common/lane_bindings.h"
 #include "metal/kernels/common/rms_inverse.h"
+#include "metal/kernels/common/sgmatrix.h"
 
 inline void draft_conv_phase(device const bfloat *input,
                              device const bfloat *dynamic,
@@ -217,6 +218,7 @@ kernel void draft_context_window_commit(
 // online softmax over its tiles, the last split adds the eight current rows,
 // and the unnormalized fp32 accumulator with its row maxima and sums lands in
 // `partial` for the fixed-order reduce.
+#if SPLASH_MPP
 template <bool Causal, ushort N>
 inline void draft_attention_split_phase(
     device bfloat *queries, device bfloat *keys, device bfloat *values,
@@ -465,6 +467,226 @@ inline void draft_attention_split_phase(
     partial[M * D + M + thread_index] = row_sum[thread_index];
   }
 }
+#else
+// draft_attention_split_phase without MPP (before macOS 26): the same split on
+// 8x8 simdgroup matrices in fp32 (sgmatrix.h), bf16 operands read straight from
+// device memory. Simdgroup g holds the scores of key tiles [g * KeyTiles,
+// (g + 1) * KeyTiles) and the output of dimension tiles [g * DimTiles,
+// (g + 1) * DimTiles), each over all M / 8 row tiles; the online softmax
+// between them is the MPP version's. The output is rescaled before each tile's
+// P x V accumulates into it rather than after.
+template <bool Causal, ushort N>
+inline void draft_attention_split_phase(
+    device bfloat *queries, device bfloat *keys, device bfloat *values,
+    device bfloat *query_keys, device bfloat *query_values,
+    device float *partial, uint value_stride, uint cache_length, uint split, uint splits,
+    threadgroup float *score_storage, threadgroup float *row_max,
+    threadgroup float *row_sum, threadgroup float *previous_scale,
+    uint thread_index, uint lane, uint simd_group) {
+  constexpr ushort M = SPLASH_DRAFT_ATTENTION_ROWS,
+                   D = SPLASH_DRAFT_HEAD_DIMENSION;
+  constexpr uint Rows = SPLASH_DRAFT_QUERY_ROWS, Window = SPLASH_DRAFT_SLIDING_WINDOW;
+  constexpr ushort Simdgroups = 8, RowTiles = M / 8, KeyTiles = N / 8 / Simdgroups,
+                   DimTiles = D / 8 / Simdgroups;
+  static_assert(M % 8 == 0 && N % (8 * Simdgroups) == 0 && D % (8 * Simdgroups) == 0,
+                "every simdgroup holds whole 8x8 tiles");
+  static_assert(Rows == 8, "the current rows are one tile of keys");
+  const sgmatrix::Lane at = sgmatrix::lane_map(lane);
+  uint common_start =
+      cache_length >= Window - 1 ? cache_length - (Window - 1) : 0;
+  uint old_count = cache_length - common_start;
+  uint physical_start = common_start % Window;
+  uint physical_end = physical_start + old_count;
+  uint wrapped =
+      physical_end > Window ? (physical_end - Window + N - 1) / N : 0;
+  uint tail_end = (min(physical_end, Window) + N - 1) / N;
+  uint resume = max(physical_start / N, wrapped);
+  uint live_tiles = wrapped + tail_end - resume;
+  if (split >= live_tiles && split + 1 != splits) {
+    if (thread_index < M)
+      partial[M * D + thread_index] = -INFINITY;
+    return;
+  }
+  // Q[row][k] and Q[row][k + 1] as the A operand's pair of this lane.
+  const auto query_pair = [&](ushort t, ushort k) {
+    device const bfloat *q = queries + uint(t * 8 + at.fm) * D + k + at.fn;
+    return float2(float(q[0]), float(q[1]));
+  };
+  // The output: rows t * 8 + at.fm, dimensions (simd_group * DimTiles + d) * 8
+  // + at.fn and the one after.
+  float2 running[RowTiles][DimTiles];
+  for (ushort t = 0; t < RowTiles; ++t)
+    for (ushort d = 0; d < DimTiles; ++d)
+      running[t][d] = float2(0.0f);
+  if (thread_index < M) {
+    row_max[thread_index] = -INFINITY;
+    row_sum[thread_index] = 0.0f;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (uint tile = split; tile < live_tiles; tile += splits) {
+    uint slot = (tile < wrapped ? tile : resume + tile - wrapped) * N;
+    // Q x K^T for this simdgroup's key tiles, over D in steps of 8.
+    for (ushort c = 0; c < KeyTiles; ++c) {
+      const uint key = uint(simd_group * KeyTiles + c) * 8 + at.fn;
+      device const bfloat *k0 = keys + (slot + key) * D + at.fm;
+      device const bfloat *k1 = k0 + D;
+      float2 scores[RowTiles];
+      for (ushort t = 0; t < RowTiles; ++t)
+        scores[t] = float2(0.0f);
+      for (ushort k = 0; k < D; k += 8) {
+        const float2 b = float2(float(k0[k]), float(k1[k]));
+        for (ushort t = 0; t < RowTiles; ++t)
+          sgmatrix::mma_acc<float>(scores[t], query_pair(t, k), b);
+      }
+      for (ushort t = 0; t < RowTiles; ++t) {
+        threadgroup float *row = score_storage + uint(t * 8 + at.fm) * N + key;
+        row[0] = scores[t].x;
+        row[1] = scores[t].y;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (ushort batch = 0; batch < M; batch += 8) {
+      ushort matrix_row = batch + simd_group;
+      uint proposal_row = matrix_row % Rows;
+      uint query_position = cache_length + proposal_row;
+      uint row_start =
+          query_position >= Window - 1 ? query_position - (Window - 1) : 0;
+      uint hidden_prefix = row_start - common_start;
+      float local_scores[N / 32];
+      float tile_max = -INFINITY;
+      for (ushort i = 0; i < N / 32; ++i) {
+        uint column = lane + i * 32;
+        uint key = slot + column;
+        uint logical_key = key >= physical_start
+                               ? key - physical_start
+                               : key + Window - physical_start;
+        bool valid = logical_key < old_count && logical_key >= hidden_prefix;
+        float score = score_storage[matrix_row * N + column] * 0.08838834765f;
+        local_scores[i] = valid ? score : -INFINITY;
+        tile_max = max(tile_max, local_scores[i]);
+      }
+      tile_max = simd_max(tile_max);
+      float next_max = max(row_max[matrix_row], tile_max);
+      bool empty = next_max == -INFINITY;
+      float scale = empty ? 1.0f : fast::exp(row_max[matrix_row] - next_max);
+      float tile_sum = 0.0f;
+      for (ushort i = 0; i < N / 32; ++i) {
+        local_scores[i] = empty ? 0.0f : fast::exp(local_scores[i] - next_max);
+        tile_sum += local_scores[i];
+      }
+      tile_sum = simd_sum(tile_sum);
+      if (lane == 0) {
+        previous_scale[matrix_row] = scale;
+        row_sum[matrix_row] = row_sum[matrix_row] * scale + tile_sum;
+        row_max[matrix_row] = next_max;
+      }
+      for (ushort i = 0; i < N / 32; ++i) {
+        uint column = lane + i * 32;
+        score_storage[matrix_row * N + column] = local_scores[i];
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // running * scale + P x V over the tile's keys in steps of 8; V is stored
+    // by dimension, value_stride apart.
+    for (ushort t = 0; t < RowTiles; ++t)
+      for (ushort d = 0; d < DimTiles; ++d)
+        running[t][d] *= previous_scale[t * 8 + at.fm];
+    for (ushort k = 0; k < N; k += 8) {
+      float2 a[RowTiles];
+      for (ushort t = 0; t < RowTiles; ++t) {
+        threadgroup const float *p = score_storage + uint(t * 8 + at.fm) * N + k + at.fn;
+        a[t] = float2(p[0], p[1]);
+      }
+      for (ushort d = 0; d < DimTiles; ++d) {
+        const uint dimension = uint(simd_group * DimTiles + d) * 8 + at.fn;
+        device const bfloat *v = values + dimension * value_stride + slot + k + at.fm;
+        const float2 b = float2(float(v[0]), float(v[value_stride]));
+        for (ushort t = 0; t < RowTiles; ++t)
+          sgmatrix::mma_acc<float>(running[t][d], a[t], b);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  if (split + 1 == splits) {
+    // The eight current rows: their keys [row][dim], their values by
+    // dimension [dim][row]. Probabilities land CurrentStride apart, as the
+    // MPP version pads them.
+    constexpr ushort CurrentN = Rows;
+    constexpr ushort CurrentStride = 16;
+    threadgroup float *current_raw_scores = score_storage + M * CurrentStride;
+    if (simd_group < RowTiles) {
+      const ushort t = simd_group;
+      device const bfloat *k0 = query_keys + at.fn * D + at.fm;
+      device const bfloat *k1 = k0 + D;
+      float2 scores = float2(0.0f);
+      for (ushort k = 0; k < D; k += 8)
+        sgmatrix::mma_acc<float>(scores, query_pair(t, k), float2(float(k0[k]), float(k1[k])));
+      threadgroup float *row = current_raw_scores + uint(t * 8 + at.fm) * CurrentN + at.fn;
+      row[0] = scores.x;
+      row[1] = scores.y;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (ushort batch = 0; batch < M; batch += 8) {
+      ushort matrix_row = batch + simd_group;
+      const bool visible =
+          lane < CurrentN && (!Causal || lane <= matrix_row % Rows);
+      float score = visible
+                        ? current_raw_scores[matrix_row * CurrentN + lane] *
+                              0.08838834765f
+                        : -INFINITY;
+      float tile_max = simd_max(score);
+      float next_max = max(row_max[matrix_row], tile_max);
+      float scale = fast::exp(row_max[matrix_row] - next_max);
+      float probability = fast::exp(score - next_max);
+      float tile_sum = simd_sum(probability);
+      if (lane == 0) {
+        previous_scale[matrix_row] = scale;
+        row_sum[matrix_row] = row_sum[matrix_row] * scale + tile_sum;
+        row_max[matrix_row] = next_max;
+      }
+      if (lane < CurrentStride) {
+        score_storage[matrix_row * CurrentStride + lane] =
+            lane < CurrentN ? probability : 0.0f;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (ushort t = 0; t < RowTiles; ++t)
+      for (ushort d = 0; d < DimTiles; ++d)
+        running[t][d] *= previous_scale[t * 8 + at.fm];
+    float2 a[RowTiles];
+    for (ushort t = 0; t < RowTiles; ++t) {
+      threadgroup const float *p = score_storage + uint(t * 8 + at.fm) * CurrentStride + at.fn;
+      a[t] = float2(p[0], p[1]);
+    }
+    for (ushort d = 0; d < DimTiles; ++d) {
+      const uint dimension = uint(simd_group * DimTiles + d) * 8 + at.fn;
+      device const bfloat *v = query_values + dimension * CurrentN + at.fm;
+      const float2 b = float2(float(v[0]), float(v[CurrentN]));
+      for (ushort t = 0; t < RowTiles; ++t)
+        sgmatrix::mma_acc<float>(running[t][d], a[t], b);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  for (ushort t = 0; t < RowTiles; ++t) {
+    for (ushort d = 0; d < DimTiles; ++d) {
+      device float *out = partial + uint(t * 8 + at.fm) * D + uint(simd_group * DimTiles + d) * 8 + at.fn;
+      out[0] = running[t][d].x;
+      out[1] = running[t][d].y;
+    }
+  }
+  if (thread_index < M) {
+    partial[M * D + thread_index] = row_max[thread_index];
+    partial[M * D + M + thread_index] = row_sum[thread_index];
+  }
+}
+#endif // SPLASH_MPP
 
 // Fixed-order combine of one (lane, query group) pair's split partials into
 // the normalized bf16 rows, so the result does not depend on which split

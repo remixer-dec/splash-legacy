@@ -56,14 +56,24 @@ PRODUCTION_AIRS := $(addprefix $(METAL_BUILD)/, \
 	$(addsuffix .air,$(PRODUCTION_KERNEL_NAMES)))
 KERNEL_HEADERS := $(sort $(wildcard runtime/metal/abi/*.h \
 	runtime/metal/kernels/common/*.h))
-# macOS 26.4 is the tested floor: the engine refuses older systems at
-# startup, and every binary and metallib records it. The MPP kernels need
-# macOS 26.2 or newer, and MPP chooses its code path by this target.
-MACOS_MIN_VERSION := 26.4
+# splash-legacy runs from macOS 14 (an M1 Max). The MPP kernels need macOS
+# 26.2 or newer, and MPP chooses its code path by this target, so a metallib
+# build (RUNTIME_METAL=0) sets it to 26.4 for the kernels.
+MACOS_MIN_VERSION := 14.0
+# RUNTIME_METAL=1 (the default): no metallib is built, as the Command Line Tools
+# have no Metal compiler. build/kernels holds each kernel source with its
+# headers inlined, which the system's own Metal compiler builds when the engine
+# starts (runtime/metal/SourceLibrary.hpp). RUNTIME_METAL=0 builds the metallib
+# with Xcode's Metal toolchain, as upstream.
+RUNTIME_METAL ?= 1
+KERNEL_SOURCES := $(BUILD)/kernels
+# WERROR= builds with warnings left as warnings, where the Command Line Tools'
+# clang warns of what the newer one does not.
+WERROR ?= -Werror
 MACOS_TARGET_FLAG := -mmacosx-version-min=$(MACOS_MIN_VERSION)
 PROD_METALFLAGS := -std=metal4.0 -O3 -Wall -Wextra -Werror -Iruntime \
-	$(MACOS_TARGET_FLAG)
-ENGINE_CXXFLAGS := -std=c++20 -O3 -Wall -Wextra -Werror -Iruntime \
+	-mmacosx-version-min=26.4
+ENGINE_CXXFLAGS := -std=c++20 -O3 -Wall -Wextra $(WERROR) -Iruntime \
 	$(MACOS_TARGET_FLAG)
 ENGINE_OBJCXXFLAGS := $(ENGINE_CXXFLAGS) -fobjc-arc
 LIB := $(BUILD)/splash.metallib
@@ -102,12 +112,12 @@ platform-check:
 		exit 1; \
 	}
 	@command -v "$(XCRUN)" >/dev/null 2>&1 || { \
-		echo "error: Xcode with Metal tools is required" >&2; \
+		echo "error: the Command Line Tools are required (xcode-select --install)" >&2; \
 		exit 1; \
 	}
-	@for tool in clang++ metal metallib; do \
+	@for tool in clang++ $(if $(filter 1,$(RUNTIME_METAL)),,metal metallib); do \
 		"$(XCRUN)" -sdk macosx -f "$$tool" >/dev/null 2>&1 || { \
-			echo "error: Xcode with Metal tools is required (missing $$tool)" >&2; \
+			echo "error: $$tool is missing$(if $(filter 1,$(RUNTIME_METAL)),; install the Command Line Tools (xcode-select --install), and Xcode's Metal toolchain for RUNTIME_METAL=0)" >&2; \
 			exit 1; \
 		}; \
 	done
@@ -201,6 +211,29 @@ $(METAL_BUILD)/shared/gguf_repack_apple7_8.air: runtime/metal/kernels/shared/ggu
 
 $(LIB): $(PRODUCTION_AIRS)
 	$(RUN_CONFIGURED) $(METALLIB) $(BUILD_INPUTS) -o $@
+
+# The kernel sources the system compiles at startup (RUNTIME_METAL=1), each
+# with its quoted includes inlined.
+METAL_BUNDLE := dev/tools/metal_bundle.py
+BUNDLED_KERNELS := $(patsubst runtime/metal/kernels/%.metal,$(KERNEL_SOURCES)/%.metal, \
+	$(PRODUCTION_KERNEL_SOURCES))
+
+$(KERNEL_SOURCES)/%.metal: runtime/metal/kernels/%.metal $(METAL_BUNDLE)
+	@$(BUILD_ID_PYTHON) $(METAL_BUNDLE) $< $@ --include-dir runtime --depfile $(@:.metal=.d)
+
+-include $(BUNDLED_KERNELS:.metal=.d)
+
+# Builds and runs the check of what the system's Metal compiler takes: the
+# language probes, then every kernel source as the engine compiles them.
+KERNEL_CHECK := $(BUILD)/kernel-check
+$(KERNEL_CHECK): dev/tools/kernel_check.mm runtime/metal/SourceLibrary.mm \
+		runtime/metal/SourceLibrary.hpp | $(BUILD)
+	$(CXX) $(ENGINE_OBJCXXFLAGS) dev/tools/kernel_check.mm runtime/metal/SourceLibrary.mm \
+		-framework Foundation -framework Metal -o $@
+
+.PHONY: kernel-check
+kernel-check: $(KERNEL_CHECK) $(BUNDLED_KERNELS)
+	$(KERNEL_CHECK) $(KERNEL_SOURCES)
 
 $(HOST_STEP_LIB): $(HOST_STEP_SOURCE) | $(BUILD)
 	$(RUN_CONFIGURED) $(METAL) $(PROD_METALFLAGS) $< -o $@ || { rm -f $@; \
@@ -363,6 +396,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/model/Runtime.cpp \
 	runtime/model/RuntimeArenas.cpp
 ENGINE_MM_SOURCES := \
+	runtime/metal/SourceLibrary.mm \
 	runtime/ane/Handoff.mm \
 	runtime/ane/Program.mm \
 	runtime/model/SafetensorsCheckpoint.mm \
@@ -434,10 +468,19 @@ $(ENGINE_LIBRARY): $(ENGINE_OBJECTS)
 	$(RM) $@
 	$(RUN_CONFIGURED) $(AR) rcs $@ $(BUILD_INPUTS)
 
+ifeq ($(RUNTIME_METAL),1)
+# A metallib beside the engine would be loaded in place of the sources: one
+# left from a RUNTIME_METAL=0 build goes.
+$(TARGET): $(ENGINE_MAIN_OBJECT) $(ENGINE_LIBRARY) $(BUNDLED_KERNELS) | $(BUILD)
+	rm -f $(LIB) $(HOST_STEP_LIB)
+	$(RUN_CONFIGURED) $(CXX) $(ENGINE_OBJCXXFLAGS) $(ENGINE_MAIN_OBJECT) $(ENGINE_LIBRARY) \
+		$(ENGINE_LINKFLAGS) -o $@
+else
 $(TARGET): $(ENGINE_MAIN_OBJECT) $(ENGINE_LIBRARY) $(LIB) \
 		| $(BUILD) $(HOST_STEP_LIB)
 	$(RUN_CONFIGURED) $(CXX) $(ENGINE_OBJCXXFLAGS) $(ENGINE_MAIN_OBJECT) $(ENGINE_LIBRARY) \
 		$(ENGINE_LINKFLAGS) -o $@
+endif
 
 clean:
 	rm -rf $(BUILD)

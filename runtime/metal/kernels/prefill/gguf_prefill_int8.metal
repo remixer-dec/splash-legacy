@@ -27,9 +27,13 @@
 #include "metal/kernels/common/gguf_tile.h"
 #include "metal/kernels/common/int8_activations.h"
 
-#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#include "metal/kernels/common/mpp.h"
 #include <metal_stdlib>
 using namespace metal;
+
+// MPP tiles: Apple7/8 run their simdgroup-matrix counterparts (kernels/shared/vision_mma.metal,
+// gguf_linear_mma.metal); without MPP this file builds no kernels.
+#if SPLASH_MPP
 
 // The schedule position, within its 32-group, of the input at slot s of the planes: chunk c = s >> 3 is lane half
 // c >> 1 and step half c & 1; chunk slot u holds step bit (u >> 1) & 1 and lane input ((u & 1) << 1) | (u >> 2).
@@ -101,3 +105,4 @@ inline uint2 prefill_int8_walk(uint at, uint2 grid) {
 QUANT_PREFILL_INT8_FORMATS(GGUF_PREFILL_INT8_FORMAT)
 #undef GGUF_PREFILL_INT8_FORMAT
 #undef GGUF_PREFILL_INT8_KERNEL
+#endif // SPLASH_MPP

@@ -3,10 +3,12 @@
 #include "metal/kernels/common/gguf_staged.h"
 #include "metal/kernels/common/gguf_tile.h"
 
-#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#include "metal/kernels/common/mpp.h"
 #include <metal_stdlib>
 using namespace metal;
+#if SPLASH_MPP
 using namespace mpp::tensor_ops;
+#endif
 
 // The staged tiles of kernels/shared/gguf_linear.metal and kernels/shared/moe_gguf.metal: dequantize the weights into
 // a half stage and run matmul2d on it, in the decode tile each simdgroup its own columns alone, in the prefill tile

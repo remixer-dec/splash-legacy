@@ -8,11 +8,13 @@
 #include "metal/kernels/common/target_rope.h"
 #include "metal/kernels/common/verify_tree.h"
 
-#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#include "metal/kernels/common/mpp.h"
 #include <metal_stdlib>
 
 using namespace metal;
+#if SPLASH_MPP
 using namespace mpp::tensor_ops;
+#endif
 
 // A block indexer (Qwen3.8-Flash-Next's QSA, for one). Past top_blocks
 // complete blocks of BLOCK_INDEXER_BLOCK tokens, a query row attends to the

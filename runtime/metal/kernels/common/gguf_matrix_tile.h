@@ -2,10 +2,15 @@
 #include "metal/abi/Gguf.h"
 #include "metal/kernels/common/gguf_staged.h"
 
-#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#include "metal/kernels/common/mpp.h"
 #include <metal_stdlib>
 using namespace metal;
+#if SPLASH_MPP
 using namespace mpp::tensor_ops;
+#endif
+
+// An MPP tile; without MPP it is left out (mpp.h).
+#if SPLASH_MPP
 
 // The matrix tile (kernels/decode/linear_gguf_matrix.metal): the column tile's geometry, GGUF_COLUMN_SPLITS
 // simdgroups along K over the same GGUF_COLUMN_COLUMNS columns, whose simdgroups run matmul2d(16, 32, 16) on
@@ -108,3 +113,4 @@ inline void matrix_sums(device const bfloat *x, uint input_size, device uchar *w
     });
   });
 }
+#endif // SPLASH_MPP

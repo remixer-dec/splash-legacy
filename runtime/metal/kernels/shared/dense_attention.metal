@@ -19,10 +19,16 @@
 
 #include "metal/abi/DenseAttention.h"
 #include <metal_stdlib>
-#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#include "metal/kernels/common/mpp.h"
 
 using namespace metal;
+#if SPLASH_MPP
 using namespace mpp::tensor_ops;
+#endif
+
+// MPP tiles: Apple7/8 run their simdgroup-matrix counterparts (kernels/shared/vision_mma.metal,
+// gguf_linear_mma.metal); without MPP this file builds no kernels.
+#if SPLASH_MPP
 
 // dense_attention_{D}: heads of D dimensions.
 template <ushort D>
@@ -191,3 +197,4 @@ dense_attention<dimensions>(device bfloat *, device bfloat *, device bfloat *, \
 // Qwen3.5's vision tower's heads of 72, Inkling 2's of 64.
 DENSE_ATTENTION_KERNEL(72)
 DENSE_ATTENTION_KERNEL(64)
+#endif // SPLASH_MPP

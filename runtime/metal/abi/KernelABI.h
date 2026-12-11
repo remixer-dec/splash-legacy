@@ -16,8 +16,10 @@
 #include "metal/abi/Sampling.h"
 #include "metal/abi/VerifyTree.h"
 #include "metal/abi/Vision.h"
-#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#include "metal/kernels/common/mpp.h"
 #include <metal_stdlib>
 
 using namespace metal;
+#if SPLASH_MPP
 using namespace mpp::tensor_ops;
+#endif

@@ -18,10 +18,10 @@ enum class GpuClass : uint8_t { Apple7, Apple9, Apple10, Apple11 };
 // Device features and memory limits used by runtime planning.
 struct DeviceCapabilities {
     std::string deviceName = "unknown";
-    // The tested floor (MACOS_MIN_VERSION in the Makefile); the MPP kernels
-    // need macOS 26.2 or newer.
-    static constexpr uint32_t kMinimumMacosMajor = 26;
-    static constexpr uint32_t kMinimumMacosMinor = 4;
+    // MACOS_MIN_VERSION in the Makefile. Below macOS 26 the kernels compile
+    // at startup without MPP (runtime/metal/SourceLibrary.hpp).
+    static constexpr uint32_t kMinimumMacosMajor = 14;
+    static constexpr uint32_t kMinimumMacosMinor = 0;
     uint32_t macosMajor = 0;
     uint32_t macosMinor = 0;
     uint32_t macosPatch = 0;

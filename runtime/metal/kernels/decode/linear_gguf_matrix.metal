@@ -18,6 +18,10 @@
 #include "metal/kernels/common/gguf_tile.h"
 #include "metal/kernels/common/split_reduce.h"
 
+// MPP tiles: Apple7/8 run their simdgroup-matrix counterparts (kernels/shared/vision_mma.metal,
+// gguf_linear_mma.metal); without MPP this file builds no kernels.
+#if SPLASH_MPP
+
 namespace gguf_matrix {
 
 // A tensor's planes, bound in slots (w0, w1, meta).
@@ -225,3 +229,4 @@ GGUF_MATRIX_ROWS(4, 64)
 #undef GGUF_SEGMENT_INDEX
 #undef GGUF_SEGMENTS
 #undef GGUF_SEGMENT
+#endif // SPLASH_MPP

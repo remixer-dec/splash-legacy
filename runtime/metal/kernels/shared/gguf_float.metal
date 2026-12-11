@@ -11,8 +11,10 @@
 #include "metal/kernels/common/gguf_embedding_formats.h"
 #include "metal/kernels/common/sgmatrix.h"
 
-#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#include "metal/kernels/common/mpp.h"
+#if SPLASH_MPP
 using namespace mpp::tensor_ops;
+#endif
 
 // The weights' rows, one of K values per output column, of type W: float or bfloat, the F32 or BF16 values as stored,
 // or Native<F>, the native blocks of quantized format F (kernels/common/gguf_embedding_formats.h), each value the fp32

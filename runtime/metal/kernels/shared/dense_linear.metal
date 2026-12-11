@@ -13,10 +13,16 @@
 #include "metal/abi/DenseLinear.h"
 #include "metal/kernels/common/dense_epilogue.h"
 #include <metal_stdlib>
-#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#include "metal/kernels/common/mpp.h"
 
 using namespace metal;
+#if SPLASH_MPP
 using namespace mpp::tensor_ops;
+#endif
+
+// MPP tiles: Apple7/8 run their simdgroup-matrix counterparts (kernels/shared/vision_mma.metal,
+// gguf_linear_mma.metal); without MPP this file builds no kernels.
+#if SPLASH_MPP
 
 // A tile stores each sum through its epilogue (dense_epilogue_store).
 template <ushort TileM, ushort TileN, ushort Simdgroups,
@@ -123,3 +129,4 @@ DENSE_LINEAR_SCALED_KERNEL(dense_linear_##tile##_scaled_residual, tile_m,     \
 DENSE_LINEAR_TILE(m64n64s8, 64, 64, 8)
 DENSE_LINEAR_TILE(m64n64s4, 64, 64, 4)
 DENSE_LINEAR_TILE(m64n128s4, 64, 128, 4)
+#endif // SPLASH_MPP

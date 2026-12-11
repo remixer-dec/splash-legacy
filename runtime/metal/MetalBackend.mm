@@ -2,6 +2,7 @@
 #include "AwakeClock.hpp"
 #include "CommandWatchdog.hpp"
 #include "Residency.hpp"
+#include "SourceLibrary.hpp"
 #include "StderrLine.hpp"
 #include "metal/abi/BlockIndexer.h"
 #include "metal/abi/BlockResidualMix.h"
@@ -338,6 +339,22 @@ id<MTLLibrary> loadLibrary(id<MTLDevice> device, const std::string &metallibPath
             "unable to load metallib " + metallibPath + ": " +
             errorDescription(error));
     }
+    return library;
+}
+
+// The production metallib, or where none was built (no Metal compiler: the
+// Command Line Tools), the kernel sources in kernels/ beside it, compiled now
+// by the system (SourceLibrary.hpp).
+id<MTLLibrary> loadKernelLibrary(id<MTLDevice> device, const std::string &metallibPath) {
+    const std::filesystem::path sources = std::filesystem::path(metallibPath).replace_filename("kernels");
+    if (std::filesystem::exists(metallibPath) || !std::filesystem::is_directory(sources))
+        return loadLibrary(device, metallibPath);
+    SourceLibraryReport report;
+    id<MTLLibrary> library = compileSourceLibrary(device, sources.string(), report);
+    logLine("Metal compiled ", report.compiled, " kernel sources in ", std::fixed, std::setprecision(1),
+            report.seconds, " s; ", report.failures.size(), " did not compile (", sources.string(),
+            "/*.log)");
+    for (const std::string &failure : report.failures) logLine("  ", failure);
     return library;
 }
 
@@ -2105,7 +2122,7 @@ struct MetalBackend::Impl {
         // The buffers before the last commit as their encoding ends, or once
         // the host steps before them returned, so the GPU starts the
         // command's work while the rest is still encoded.
-        residency->command();
+        if (residency) residency->command();
         // Metal may autorelease the command and its encoder, and the serving
         // loop's pool never drains, so their temporary ownership ends with
         // this submission. The command retains everything the GPU still
@@ -2590,7 +2607,7 @@ MetalBackend::MetalBackend(std::string metallibPath, double residencyKeepAliveSe
                     DISPATCH_QUEUE_SERIAL,
                     DISPATCH_AUTORELEASE_FREQUENCY_WORK_ITEM))];
 
-        impl_->library = loadLibrary(impl_->device, metallibPath);
+        impl_->library = loadKernelLibrary(impl_->device, metallibPath);
         impl_->hostStepLibraryPath =
             std::filesystem::path(metallibPath).replace_filename(kHostStepLibrary).string();
         // Ending residency dispatches a kernel built here, so no pipeline or
@@ -2608,10 +2625,13 @@ MetalBackend::MetalBackend(std::string metallibPath, double residencyKeepAliveSe
                 return now;
             };
         }
-        impl_->residency = std::make_shared<Residency>(
-            impl_->device,
-            impl_->newPipeline(impl_->library, Residency::kKickPipeline), residencyKeepAliveSeconds,
-            std::move(busy));
+        // Residency sets need macOS 15; on macOS 14 buffers go without one, and
+        // each command makes resident what its encoders use as before.
+        if (@available(macOS 15.0, *))
+            impl_->residency = std::make_shared<Residency>(
+                impl_->device,
+                impl_->newPipeline(impl_->library, Residency::kKickPipeline), residencyKeepAliveSeconds,
+                std::move(busy));
     }
     impl_->sampleDeviceMemory();
 }

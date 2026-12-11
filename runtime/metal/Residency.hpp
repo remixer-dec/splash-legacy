@@ -12,6 +12,11 @@
 #include <mutex>
 #include <string_view>
 
+// MTLResidencySet is macOS 15 API. The backend creates a Residency only where
+// the system has it (MetalBackend::MetalBackend); on macOS 14 it has none.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunguarded-availability-new"
+
 namespace splash::metal {
 
 // Holds every buffer of a backend in one residency set, wired between the
@@ -192,3 +197,5 @@ private:
 };
 
 } // namespace splash::metal
+
+#pragma clang diagnostic pop
