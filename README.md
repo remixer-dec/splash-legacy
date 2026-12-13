@@ -35,7 +35,7 @@ installs `install/requirements.txt` into it with pip, unless `SPLASH_PYTHON=pyth
 
 ## Results so far
 
-M1 Max, 24-core GPU, 32 GB (a Docker VM beside it), macOS 14, `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS` with
+M1 Max, 24-core GPU, 32 GB (a Docker VM beside it), macOS 14, [`Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS`](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) with
 `incoai/Qwen4-35B-A3B-DFlash2` as the draft, KV cache int8, the defaults otherwise. Six sequential requests
 of one short prompt, temperature 0, 400 tokens, thinking off:
 
