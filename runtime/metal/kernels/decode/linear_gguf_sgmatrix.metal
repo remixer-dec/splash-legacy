@@ -400,6 +400,22 @@ __attribute__((always_inline)) inline void load_span_chunks(thread WeightStream 
   }
 }
 
+// Q8_0 span i's chunks and half scales of the two fragments' columns, from their weight and scale streams.
+template <class F>
+__attribute__((always_inline)) inline void load_q80_span(thread WeightStream (&p0)[2], thread WeightStream (&p1)[2],
+                                                         thread WeightStream (&pm)[2], uint c, uint i,
+                                                         thread typename F::Chunk (&ch)[2][2],
+                                                         thread typename F::Meta (&mt)[2][2]) {
+#pragma unroll
+  for (uint nf = 0; nf < 2; ++nf)
+#pragma unroll
+    for (uint q = 0; q < 2; ++q) {
+      const ulong g = 2 * ulong(i) + q;
+      ch[nf][q] = F::loadChunk(p0[nf] + g * QUANT_TILE_ROWS * F::P0, p1[nf] + g * QUANT_TILE_ROWS * F::P1, c);
+      mt[nf][q] = F::loadMeta(pm[nf] + g * QUANT_TILE_ROWS * F::MetaBytes);
+    }
+}
+
 // One threadgroup: 4 simdgroups x GGUF_REGISTER_COLUMNS = GGUF_TILE_COLUMNS columns of one segment,
 // L request lanes of eight rows, one K partition (tg.y) of `splits`, into a destination of type Out; F32 widens the
 // operands for Apple7/8.
@@ -447,6 +463,60 @@ inline void decode(device const TableElem<F32> *table, device const float *sums,
   float2 acc[L][2];
 #pragma unroll
   for (uint r = 0; r < L; ++r) acc[r][0] = acc[r][1] = float2(0);
+  // Apple7/8 Q8_0 projections at 1-3 lanes (excluding the fp32 vocabulary head,
+  // where extra prefetch registers cut occupancy across 3,880 unsplit tiles, and
+  // L=4, where 4-lane accumulators + prefetch ring spill registers on Apple7):
+  // each lane loads its own four half scales directly from `meta` (avoiding the
+  // two threadgroup barriers per span) and keeps the next span's payloads and
+  // scales in flight during the current span's MMAs. Exact same scales, MMA
+  // chains, and FMA order as the stock loop (bitwise identical).
+  if constexpr (F32 && L <= 3 && F::Id == GGUF_FMT_Q80 && !is_same_v<Out, float>) {
+    static_assert(S::UnitSpans == 1 && S::CG == 1 && !S::HasMin && !S::Seeded && !S::SpanChain,
+                  "Q8_0: one span a unit, one chain per 32 inputs, closed by its scale alone");
+    const uint n = u1 - u0;
+    if (n > 0) {
+      device uchar *pm[2];
+#pragma unroll
+      for (uint nf = 0; nf < 2; ++nf) {
+        const ulong at = (ulong(plane_tile) * groups + 2 * first) * QUANT_TILE_ROWS + plane_row + nf * 8 + fm;
+        pm[nf] = meta + at * F::MetaBytes;
+      }
+      typename F::Chunk ch[2][2];
+      typename F::Meta mt[2][2];
+      load_q80_span<F>(p0, p1, pm, c, 0, ch, mt);
+      for (uint i = 0; i < n; ++i) {
+        vec<OperandType<F, F32>, 2> a[2][2][4];
+        float cs[2][2];
+#pragma unroll
+        for (uint q = 0; q < 2; ++q)
+#pragma unroll
+          for (uint nf = 0; nf < 2; ++nf) {
+#pragma unroll
+            for (uint f = 0; f < 4; ++f) a[q][nf][f] = operand_f32<F>(ch[nf][q], f, lut);
+            cs[nf][q] = F::coef(mt[nf][q], 0).s.x;
+          }
+        if (i + 1 < n) load_q80_span<F>(p0, p1, pm, c, i + 1, ch, mt);
+        device const vec<T, 8> *xs = xt + ulong(i) * (GGUF_TABLE16_SPAN_VALUES / 8);
+#pragma unroll
+        for (uint q = 0; q < 2; ++q) {
+#pragma unroll
+          for (uint r = 0; r < L; ++r) {
+            const vec<T, 8> bq = xs[ulong(r) * K + (8 * q + fm) * 4 + c];
+            vec<InputType<F32>, 2> bv[4];
+#pragma unroll
+            for (uint f = 0; f < 4; ++f) bv[f] = reinterpret_cast<thread const vec<T, 2> *>(&bq)[f];
+#pragma unroll
+            for (uint nf = 0; nf < 2; ++nf) {
+              float2 dot = float2(0);
+#pragma unroll
+              for (uint f = 0; f < 4; ++f) sgmatrix::mma_mixed(dot, a[q][nf][f], bv[f]);
+              acc[r][nf] = fma(dot, cs[nf][q], acc[r][nf]);
+            }
+          }
+        }
+      }
+    }
+  } else {
   load_span_chunks<F>(p0, p1, c, cur);
   for (uint u = u0; u < u1; ++u) {
     // This unit's coefficients for the simdgroup's NC columns, each decoded
@@ -612,6 +682,7 @@ inline void decode(device const TableElem<F32> *table, device const float *sums,
       }
     }
   }
+  }
   if (splits > 1) {
     // Partials [lane][split][8 rows][destination columns], one counter per
     // tile of destination columns: the segments of a projection never share them.
@@ -630,15 +701,60 @@ inline void decode(device const TableElem<F32> *table, device const float *sums,
         split_store(slot + stride, acc[r][nf].y);
       }
     if (!split_arrive_last(counter, splits, tid, arrival)) return;
+    if constexpr (F32 && L <= 3) {
+      // Apple7/8 (1-3 lanes): batch 4 splits' partial loads together before
+      // adding them in split order from zero (bitwise identical to split_sum,
+      // hiding per-split coherent-load latency on heavily split projections;
+      // L=4 keeps split_sum to avoid register spills).
+      constexpr uint G = 4;
+      float2 total[L][2];
 #pragma unroll
-    for (uint r = 0; r < L; ++r)
+      for (uint r = 0; r < L; ++r) total[r][0] = total[r][1] = float2(0);
+      for (uint s0 = 0; s0 < splits; s0 += G) {
+        float2 v[G][L][2];
 #pragma unroll
-      for (uint nf = 0; nf < 2; ++nf) {
-        device SPLASH_COHERENT const float *first_slot =
-            partials + (ulong(r) * splits * 8 + fn) * stride + p.out_offset + base + nf * 8 + fm;
-        acc[r][nf] = float2(split_sum_strided(acc[r][nf].x, tg.y, splits, first_slot, split_stride),
-                            split_sum_strided(acc[r][nf].y, tg.y, splits, first_slot + stride, split_stride));
+        for (uint j = 0; j < G; ++j)
+#pragma unroll
+          for (uint r = 0; r < L; ++r)
+#pragma unroll
+            for (uint nf = 0; nf < 2; ++nf) {
+              const uint s = s0 + j;
+              float2 x = float2(0);
+              if (s < splits) {
+                if (s == tg.y) {
+                  x = acc[r][nf];
+                } else {
+                  device SPLASH_COHERENT const float *slot =
+                      partials + ((ulong(r) * splits + s) * 8 + fn) * stride + p.out_offset + base + nf * 8 + fm;
+                  x = float2(split_load(slot), split_load(slot + stride));
+                }
+              }
+              v[j][r][nf] = x;
+            }
+#pragma unroll
+        for (uint j = 0; j < G; ++j)
+          if (s0 + j < splits)
+#pragma unroll
+            for (uint r = 0; r < L; ++r)
+#pragma unroll
+              for (uint nf = 0; nf < 2; ++nf) {
+#pragma clang fp reassociate(off)
+                total[r][nf] += v[j][r][nf];
+              }
       }
+#pragma unroll
+      for (uint r = 0; r < L; ++r) acc[r][0] = total[r][0], acc[r][1] = total[r][1];
+    } else {
+#pragma unroll
+      for (uint r = 0; r < L; ++r)
+#pragma unroll
+        for (uint nf = 0; nf < 2; ++nf) {
+          device SPLASH_COHERENT const float *first_slot =
+              partials + (ulong(r) * splits * 8 + fn) * stride + p.out_offset + base + nf * 8 + fm;
+          acc[r][nf] = float2(split_sum_strided(acc[r][nf].x, tg.y, splits, first_slot, split_stride),
+                              split_sum_strided(acc[r][nf].y, tg.y, splits, first_slot + stride, split_stride));
+        }
+    }
     split_release(counter, tid);
   }
 #pragma unroll
